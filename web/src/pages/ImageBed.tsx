@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent, ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -22,7 +22,9 @@ import { Button } from '../components/ui/Button'
 import { LinkButton } from '../components/ui/LinkButton'
 import { DialogWrap } from '../components/ui/Dialog'
 import { Select } from '../components/ui/Select'
+import { Tooltip } from '../components/ui/Tooltip'
 import {
+  IconCheck,
   IconCloud,
   IconCopy,
   IconGrid,
@@ -41,6 +43,22 @@ import { useStyles } from './ImageBed.styles'
 type StatusData = Awaited<ReturnType<typeof fetchImageBedStatus>>
 type TimeFilter = 'all' | 'today' | 'month'
 type ViewMode = 'grid' | 'list'
+
+async function writeClipboard(value: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value)
+    return
+  }
+  const textarea = document.createElement('textarea')
+  textarea.value = value
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  textarea.select()
+  const copied = document.execCommand('copy')
+  textarea.remove()
+  if (!copied) throw new Error('copy failed')
+}
 
 export function ImageBedPage() {
   const css = useStyles()
@@ -109,12 +127,14 @@ function ImageBedContent({ status }: { status: StatusData }) {
   const css = useStyles()
   const queryClient = useQueryClient()
   const fileInput = useRef<HTMLInputElement>(null)
+  const copyTimerRef = useRef<number | undefined>(undefined)
   const [uploading, setUploading] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [page, setPage] = useState(1)
   const [timeFilter, setTimeFilter] = useState<TimeFilter>('all')
   const [viewMode, setViewMode] = useState<ViewMode>('grid')
   const [copied, setCopied] = useState('')
+  const [copiedAnnouncement, setCopiedAnnouncement] = useState('')
   const [infoOpen, setInfoOpen] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<ImageRecord | null>(null)
 
@@ -142,7 +162,7 @@ function ImageBedContent({ status }: { status: StatusData }) {
     onError: (error) => toastError(errorMessage(error, '删除失败')),
   })
 
-  async function onUpload(files: FileList | File[]) {
+  const onUpload = useCallback(async (files: FileList | File[]) => {
     const queuedFiles = Array.from(files)
     if (queuedFiles.length === 0) return
     setUploading(true)
@@ -156,7 +176,28 @@ function ImageBedContent({ status }: { status: StatusData }) {
       setUploading(false)
       if (fileInput.current) fileInput.current.value = ''
     }
-  }
+  }, [queryClient])
+
+  useEffect(() => {
+    function handleDocumentPaste(event: globalThis.ClipboardEvent) {
+      if (uploading || infoOpen || deleteTarget) return
+      const target = event.target
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return
+      const files = Array.from(event.clipboardData?.files ?? []).filter((file) => file.type.startsWith('image/'))
+      if (files.length > 0) {
+        event.preventDefault()
+        void onUpload(files)
+      }
+    }
+    document.addEventListener('paste', handleDocumentPaste)
+    return () => document.removeEventListener('paste', handleDocumentPaste)
+  }, [deleteTarget, infoOpen, onUpload, uploading])
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+    }
+  }, [])
 
   function onDrop(event: DragEvent<HTMLButtonElement>) {
     event.preventDefault()
@@ -164,10 +205,19 @@ function ImageBedContent({ status }: { status: StatusData }) {
     if (!uploading) void onUpload(event.dataTransfer.files)
   }
 
-  async function copyText(value: string, key: string) {
-    await navigator.clipboard.writeText(value)
-    setCopied(key)
-    window.setTimeout(() => setCopied(''), 1600)
+  async function copyText(value: string, key: string, label: string) {
+    try {
+      await writeClipboard(value)
+      setCopied(key)
+      setCopiedAnnouncement(`已复制${label}`)
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied('')
+        setCopiedAnnouncement('')
+      }, 1800)
+    } catch {
+      toastError('无法访问剪贴板，请手动复制')
+    }
   }
 
   return (
@@ -183,7 +233,7 @@ function ImageBedContent({ status }: { status: StatusData }) {
       <section className={css.dropPanel} aria-labelledby="upload-title">
         <button
           type="button"
-          className={mergeClasses(css.dropZone, dragging ? css.dropZoneActive : '')}
+          className={mergeClasses(css.dropZone, dragging && css.dropZoneActive)}
           disabled={uploading}
           onClick={() => fileInput.current?.click()}
           onDragEnter={(event) => { event.preventDefault(); setDragging(true) }}
@@ -193,12 +243,16 @@ function ImageBedContent({ status }: { status: StatusData }) {
           }}
           onDrop={onDrop}
         >
-          <span className={css.uploadIcon}><IconCloud size={28} /></span>
+          <span className={mergeClasses(css.dropCorner, css.dropCornerTL)} data-drop-corner="" aria-hidden="true" />
+          <span className={mergeClasses(css.dropCorner, css.dropCornerTR)} data-drop-corner="" aria-hidden="true" />
+          <span className={mergeClasses(css.dropCorner, css.dropCornerBL)} data-drop-corner="" aria-hidden="true" />
+          <span className={mergeClasses(css.dropCorner, css.dropCornerBR)} data-drop-corner="" aria-hidden="true" />
+          <span className={css.uploadIcon} data-drop-icon="" aria-hidden="true"><IconCloud size={24} /></span>
           <span className={css.dropCopy}>
             <strong id="upload-title" className={css.uploadTitle}>
-              {uploading ? '正在上传图片…' : '拖拽图片到这里，或点击上传'}
+              {uploading ? '正在上传图片…' : dragging ? '松开即可上传' : '拖拽图片到这里，或点击上传'}
             </strong>
-            <span className={css.uploadHint}>支持 JPG、PNG、WEBP、GIF，单张不超过 10MB</span>
+            <span className={css.uploadHint}>支持 JPG / PNG / WebP / GIF，单张不超过 10 MB，也可以直接粘贴剪贴板图片</span>
           </span>
         </button>
         <input
@@ -212,87 +266,93 @@ function ImageBedContent({ status }: { status: StatusData }) {
         />
       </section>
 
-          <section className={css.historySection} aria-labelledby="history-title">
-            <div className={css.historyHeader}>
-              <div className={css.historyTitleWrap}>
-                <h2 id="history-title" className={css.historyTitle}>图片历史</h2>
-                <button
-                  type="button"
-                  className={css.iconButton}
-                  aria-label="刷新图片历史"
-                  onClick={() => void history.refetch()}
-                >
+      <section className={css.historySection} aria-labelledby="history-title">
+        <div className={css.historyHeader}>
+          <div className={css.historyTitleWrap}>
+            <h2 id="history-title" className={css.historyTitle}>图片历史</h2>
+            <Tooltip content="刷新图片历史">
+              <button
+                type="button"
+                className={css.iconButton}
+                aria-label="刷新图片历史"
+                onClick={() => void history.refetch()}
+              >
+                <span className={mergeClasses(css.inlineIcon, history.isFetching && css.spinningIcon)} aria-hidden="true">
                   <IconRefresh size={15} />
-                </button>
-                <span className={css.historyCount}>{history.data?.total ?? 0} 张</span>
-              </div>
-              <div className={css.historyTools}>
-                <Select
-                  value={timeFilter}
-                  onValueChange={(nextValue) => setTimeFilter(nextValue as TimeFilter)}
-                  options={[
-                    { value: 'all', label: '全部时间' },
-                    { value: 'today', label: '今天' },
-                    { value: 'month', label: '本月' },
-                  ]}
-                  ariaLabel="按时间筛选"
-                  width="content"
-                />
-                <ViewSwitcher
-                  ariaLabel="显示方式"
-                  iconOnly
-                  value={viewMode}
-                  onChange={(next) => setViewMode(next as ViewMode)}
-                  options={[
-                    { value: 'grid', label: '网格视图', icon: <IconGrid size={16} /> },
-                    { value: 'list', label: '列表视图', icon: <IconList size={16} /> },
-                  ]}
-                />
-              </div>
-            </div>
+                </span>
+              </button>
+            </Tooltip>
+            <span className={css.historyCount}>{history.data?.total ?? 0} 张</span>
+          </div>
+          <div className={css.historyTools}>
+            <Select
+              value={timeFilter}
+              onValueChange={(nextValue) => setTimeFilter(nextValue as TimeFilter)}
+              options={[
+                { value: 'all', label: '全部时间' },
+                { value: 'today', label: '今天' },
+                { value: 'month', label: '本月' },
+              ]}
+              ariaLabel="按时间筛选"
+              width="content"
+            />
+            <ViewSwitcher
+              ariaLabel="显示方式"
+              iconOnly
+              value={viewMode}
+              onChange={(next) => setViewMode(next as ViewMode)}
+              options={[
+                { value: 'grid', label: '网格视图', icon: <IconGrid size={16} /> },
+                { value: 'list', label: '列表视图', icon: <IconList size={16} /> },
+              ]}
+            />
+          </div>
+        </div>
 
-            {history.isPending ? <StateView kind="pending" title="正在加载图片…" /> : null}
-            {history.isSuccess && visibleImages.length === 0 ? (
-              timeFilter === 'all'
-                ? (
-                  <StateView
-                    kind="empty"
-                    icon={<IconImage size={22} />}
-                    title="还没有上传过图片"
-                  />
-                )
-                : <StateView kind="filtered" icon={<IconImage size={22} />} title="这个时间范围内没有图片" />
-            ) : null}
+        {history.isPending ? <StateView kind="pending" title="正在加载图片…" /> : null}
+        {history.isSuccess && visibleImages.length === 0 ? (
+          timeFilter === 'all'
+            ? (
+              <StateView
+                kind="empty"
+                icon={<IconImage size={22} />}
+                title="还没有上传过图片"
+              />
+            )
+            : <StateView kind="filtered" icon={<IconImage size={22} />} title="这个时间范围内没有图片" />
+        ) : null}
 
-            <div className={viewMode === 'grid' ? css.imageGrid : css.imageList}>
-              {visibleImages.map((image) => (
-                <ImageCard
-                  key={image.image_id}
-                  image={image}
-                  list={viewMode === 'list'}
-                  copied={copied}
-                  onCopy={copyText}
-                  onDelete={() => setDeleteTarget(image)}
-                />
-              ))}
-            </div>
+        <div className={viewMode === 'grid' ? css.imageGrid : css.imageList}>
+          {visibleImages.map((image) => (
+            <ImageCard
+              key={image.image_id}
+              image={image}
+              list={viewMode === 'list'}
+              copied={copied}
+              onCopy={copyText}
+              onDelete={() => setDeleteTarget(image)}
+            />
+          ))}
+        </div>
 
-            {history.isSuccess && history.data.total > 50 ? (
-              <div className={css.pager}>
-                <span>第 {page} 页</span>
-                <Button variant="secondary" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>
-                  上一页
-                </Button>
-                <Button
-                  variant="secondary"
-                  disabled={page * 50 >= history.data.total}
-                  onClick={() => setPage((value) => value + 1)}
-                >
-                  下一页
-                </Button>
-              </div>
-            ) : null}
-          </section>
+        {history.isSuccess && history.data.total > 50 ? (
+          <div className={css.pager}>
+            <span>第 {page} 页</span>
+            <Button variant="secondary" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>
+              上一页
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={page * 50 >= history.data.total}
+              onClick={() => setPage((value) => value + 1)}
+            >
+              下一页
+            </Button>
+          </div>
+        ) : null}
+      </section>
+
+      <div className={css.srStatus} aria-live="polite">{copiedAnnouncement}</div>
 
       {infoOpen ? (
         <DialogWrap
@@ -305,10 +365,10 @@ function ImageBedContent({ status }: { status: StatusData }) {
             <div>
               <p className={css.sideLabel}>当前图床目标</p>
               <div className={css.targetSummary}>
-                <span className={css.targetSummaryIcon}><IconImage size={18} /></span>
+                <span className={css.targetSummaryIcon} aria-hidden="true"><IconImage size={18} /></span>
                 <div className={css.targetSummaryText}>
-                  <strong>{status.source_name || '已绑定存储源'}</strong>
-                  <span>全站唯一</span>
+                  <strong className={css.targetSummaryTitle}>{status.source_name || '已绑定存储源'}</strong>
+                  <span className={css.targetSummaryMeta}>全站唯一</span>
                 </div>
                 <span className={css.statusBadge}>正常</span>
               </div>
@@ -325,7 +385,12 @@ function ImageBedContent({ status }: { status: StatusData }) {
                 label="PicGo API Token"
                 value={tokenStatus.data?.image_bed.exists ? `已配置 ${tokenStatus.data.image_bed.count} 个 · 明文仅在创建时显示` : '尚未配置'}
                 action={
-                  <Link to="/app/settings" search={{ section: 'profile' }} onClick={() => setInfoOpen(false)}>
+                  <Link
+                    to="/app/settings"
+                    search={{ section: 'profile' }}
+                    className={css.infoActionLink}
+                    onClick={() => setInfoOpen(false)}
+                  >
                     管理
                   </Link>
                 }
@@ -333,7 +398,7 @@ function ImageBedContent({ status }: { status: StatusData }) {
               <InfoRow
                 label="API 接口地址"
                 value={apiEndpoint}
-                action={<CopyButton copied={copied === 'api'} onClick={() => void copyText(apiEndpoint, 'api')} />}
+                action={<CopyButton copied={copied === 'api'} onClick={() => void copyText(apiEndpoint, 'api', 'API 接口地址')} />}
               />
               <InfoRow
                 label="Markdown 示例"
@@ -341,7 +406,7 @@ function ImageBedContent({ status }: { status: StatusData }) {
                 action={
                   <CopyButton
                     copied={copied === 'markdown-example'}
-                    onClick={() => void copyText('![图片](https://your-domain/i/xxx.jpg)', 'markdown-example')}
+                    onClick={() => void copyText('![图片](https://your-domain/i/xxx.jpg)', 'markdown-example', 'Markdown 示例')}
                   />
                 }
               />
@@ -372,7 +437,7 @@ function ImageBedContent({ status }: { status: StatusData }) {
             </>
           )}
         >
-          <p style={{ margin: 0 }}>物理文件会一并删除，请确认继续。</p>
+          <p className={css.dialogNote}>物理文件会一并删除，请确认继续。</p>
         </DialogWrap>
       ) : null}
     </AppFrame>
@@ -384,8 +449,8 @@ function InfoRow({ label, value, action }: { label: string; value: string; actio
   return (
     <div className={css.infoRow}>
       <div className={css.infoText}>
-        <span>{label}</span>
-        <strong title={value}>{value}</strong>
+        <span className={css.infoLabel}>{label}</span>
+        <strong className={css.infoValue} title={value}>{value}</strong>
       </div>
       {action}
     </div>
@@ -398,8 +463,7 @@ function CopyButton({ copied, onClick }: { copied: boolean; onClick: () => void 
       variant="ghost"
       onClick={onClick}
       aria-label="复制"
-      title="复制"
-      icon={<IconCopy size={14} />}
+      icon={copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
     >{copied ? '已复制' : '复制'}</Button>
   )
 }
@@ -414,18 +478,33 @@ function ImageCard({
   image: ImageRecord
   list: boolean
   copied: string
-  onCopy: (value: string, key: string) => Promise<void>
+  onCopy: (value: string, key: string, label: string) => Promise<void>
   onDelete: (imageId: string) => void
 }) {
   const css = useStyles()
   const name = image.original_filename || `${image.image_id}.${image.ext}`
   const markdown = `![${name}](${image.public_url})`
+  const mdCopied = copied === `md-${image.image_id}`
+  const urlCopied = copied === `url-${image.image_id}`
+
   return (
-    <article className={list ? css.imageCardList : css.imageCard}>
-      <a href={image.public_url} target="_blank" rel="noreferrer" className={list ? css.thumbLinkList : css.thumbLink}>
-        <Image className={list ? css.imageThumbList : css.imageThumb} fit="cover" src={image.thumbnail_url || image.public_url} alt={name} loading="lazy" />
+    <article className={mergeClasses(css.imageCard, list && css.imageCardList)}>
+      <a
+        href={image.public_url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={mergeClasses(css.thumbLink, list && css.thumbLinkList)}
+      >
+        <Image
+          className={mergeClasses(css.imageThumb, list && css.imageThumbList)}
+          data-image-thumb=""
+          fit="cover"
+          src={image.thumbnail_url || image.public_url}
+          alt={name}
+          loading="lazy"
+        />
       </a>
-      <div className={css.imageBody}>
+      <div className={mergeClasses(css.imageBody, list && css.imageBodyList)}>
         <strong className={css.imageName} title={name}>{name}</strong>
         <div className={css.imageMeta}>
           <span>{formatImageDate(image.created_at)}</span>
@@ -433,27 +512,43 @@ function ImageCard({
           <span>{formatBytes(image.size)}</span>
         </div>
       </div>
-      <div className={css.imageActions}>
-        <button
-          type="button"
-          className={css.actionButton}
-          aria-label="复制 Markdown"
-          title={copied === `md-${image.image_id}` ? '已复制' : '复制 Markdown'}
-          onClick={() => void onCopy(markdown, `md-${image.image_id}`)}
-        ><IconLink size={15} /></button>
-        <button
-          type="button"
-          className={css.actionButton}
-          aria-label="复制图片链接"
-          title={copied === `url-${image.image_id}` ? '已复制' : '复制链接'}
-          onClick={() => void onCopy(image.public_url, `url-${image.image_id}`)}
-        ><IconCopy size={15} /></button>
-        <button
-          type="button"
-          className={css.deleteButton}
-          aria-label="删除图片"
-          onClick={() => onDelete(image.image_id)}
-        ><IconTrash size={15} /></button>
+      <div className={mergeClasses(css.imageActions, list && css.imageActionsList)}>
+        <Tooltip content={mdCopied ? '已复制 Markdown' : '复制 Markdown'}>
+          <span className={css.actionTriggerWrap}>
+            <button
+              type="button"
+              className={mergeClasses(css.actionButton, mdCopied && css.actionButtonCopied)}
+              aria-label="复制 Markdown"
+              onClick={() => void onCopy(markdown, `md-${image.image_id}`, 'Markdown 链接')}
+            >
+              <span className={css.inlineIcon} aria-hidden="true">{mdCopied ? <IconCheck size={15} /> : <IconLink size={15} />}</span>
+            </button>
+          </span>
+        </Tooltip>
+        <Tooltip content={urlCopied ? '已复制直链' : '复制图片链接'}>
+          <span className={css.actionTriggerWrap}>
+            <button
+              type="button"
+              className={mergeClasses(css.actionButton, urlCopied && css.actionButtonCopied)}
+              aria-label="复制图片链接"
+              onClick={() => void onCopy(image.public_url, `url-${image.image_id}`, '图片直链')}
+            >
+              <span className={css.inlineIcon} aria-hidden="true">{urlCopied ? <IconCheck size={15} /> : <IconCopy size={15} />}</span>
+            </button>
+          </span>
+        </Tooltip>
+        <Tooltip content="删除图片">
+          <span className={css.actionTriggerWrap}>
+            <button
+              type="button"
+              className={mergeClasses(css.actionButton, css.deleteButton)}
+              aria-label="删除图片"
+              onClick={() => onDelete(image.image_id)}
+            >
+              <span className={css.inlineIcon} aria-hidden="true"><IconTrash size={15} /></span>
+            </button>
+          </span>
+        </Tooltip>
       </div>
     </article>
   )
@@ -461,7 +556,12 @@ function ImageCard({
 
 function Stat({ label, value }: { label: string; value: string }) {
   const css = useStyles()
-  return <div className={css.statRow}><dt>{label}</dt><dd>{value}</dd></div>
+  return (
+    <div className={css.statRow}>
+      <dt className={css.statLabel}>{label}</dt>
+      <dd className={css.statValue}>{value}</dd>
+    </div>
+  )
 }
 
 function filterImages(images: ImageRecord[], filter: TimeFilter) {

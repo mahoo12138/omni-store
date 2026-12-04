@@ -23,8 +23,23 @@ export const layout = {
   // 避免 max-width 断点重叠时小档规则被大档覆盖。
   dashboardTileMinWidth: '260px',
   stateMinHeight: '270px',
-  // 图床上传区的拖放高度（>32px，按约定集中在这里）
+  // 图床（公开匿名 /upload 与登录 /app/image-bed）结构尺寸（>32px，按约定集中在这里）
   imageBedDropMinHeight: '180px',
+  imageBedDropCompactMinHeight: '116px',
+  imageBedDropIconSize: '48px',
+  imageBedDropMetaMinWidth: '210px',
+  imageBedPreviewSize: '64px',
+  imageBedPreviewCompactSize: '52px',
+  imageBedLinkRowHeight: '38px',
+  imageBedLinkRowHeightTouch: '44px',
+  imageBedCopyMinWidth: '80px',
+  imageBedGridCardMinWidth: '208px',
+  imageBedListThumbWidth: '104px',
+  imageBedListThumbHeight: '68px',
+  imageBedListThumbCompactWidth: '72px',
+  imageBedListThumbCompactHeight: '56px',
+  imageBedActionSizeTouch: '44px',
+  imageBedTargetIconSize: '36px',
   // 状态面的内边距与品牌水印尺寸（>32px，按约定放这里）
   statePadding: 'clamp(24px, 4vw, 48px)',
   stateMaxWidth: '960px',
