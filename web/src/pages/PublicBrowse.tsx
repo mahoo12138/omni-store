@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { mergeClasses } from '@fluentui/react-components'
 import { useLocation, useNavigate } from '@tanstack/react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ApiRequestError } from '../api/client'
@@ -125,38 +126,44 @@ export function PublicBrowsePage() {
             }}          />
         ) : (
           <div className={css.browsePanel}>
-            <div className={ft.toolbar}>
+            <div className={css.toolbar}>
               <div className={css.readOnlyNotice} role="note">
-                <IconInfo size={15} />
+                <span className={css.readOnlyIcon} aria-hidden="true"><IconInfo size={15} /></span>
                 <span>公开目录仅支持预览和下载</span>
               </div>
-              <div className={ft.toolbarGroup}>
-                <span className={ft.searchBox}>
-                  <span className={ft.searchIcon}>
+              <div className={css.toolbarRight}>
+                <span className={css.searchControl}>
+                  <span className={css.searchIcon} aria-hidden="true">
                     <IconSearch size={16} />
                   </span>
                   <input
-                    className={ft.searchInput}
+                    className={css.searchInput}
                     placeholder="搜索文件或文件夹"
+                    aria-label="搜索文件或文件夹"
                     value={filter}
                     onChange={(e) => setFilter(e.target.value)}
                   />
                 </span>
-                <ViewSwitcher
-                  ariaLabel="视图切换"
-                  iconOnly
-                  value={view}
-                  onChange={(next) => setView(next as ViewMode)}
-                  options={[
-                    { value: 'list', label: '列表视图', icon: <IconList size={16} />, title: '列表视图' },
-                    { value: 'grid', label: '网格视图', icon: <IconGrid size={16} />, title: '网格视图' },
-                  ]}
-                />
-                <Button
-                  variant="ghost"
-                  aria-label="刷新目录"
-                  onClick={() => queryClient.invalidateQueries({ queryKey: ['public-browse'] })}
-                  title="刷新" icon={<IconRefresh />} />
+                <span className={css.toolbarActions}>
+                  <Tooltip content="刷新目录">
+                    <Button
+                      variant="ghost"
+                      aria-label="刷新目录"
+                      onClick={() => queryClient.invalidateQueries({ queryKey: ['public-browse'] })}
+                      icon={<IconRefresh size={16} />}
+                    />
+                  </Tooltip>
+                  <ViewSwitcher
+                    ariaLabel="视图切换"
+                    iconOnly
+                    value={view}
+                    onChange={(next) => setView(next as ViewMode)}
+                    options={[
+                      { value: 'list', label: '列表视图', icon: <IconList size={16} />, title: '列表视图' },
+                      { value: 'grid', label: '网格视图', icon: <IconGrid size={16} />, title: '网格视图' },
+                    ]}
+                  />
+                </span>
               </div>
             </div>
 
@@ -187,14 +194,16 @@ export function PublicBrowsePage() {
                 }
               />
             ) : (
-              <FileGrid
-                entries={entries}
-                loading={browse.isPending}
-                filtered={!!filter.trim()}
-                onOpenDir={(name) => goTo(segments.concat(name).join('/'))}
-                onOpenFile={openPreview}
-                virtualPath={virtualPath}
-              />
+              <div className={css.gridWrap}>
+                <FileGrid
+                  entries={entries}
+                  loading={browse.isPending}
+                  filtered={!!filter.trim()}
+                  onOpenDir={(name) => goTo(segments.concat(name).join('/'))}
+                  onOpenFile={openPreview}
+                  virtualPath={virtualPath}
+                />
+              </div>
             )}
 
             {previewIndex !== null && previewItems.length > 0 ? (
@@ -302,7 +311,7 @@ function GridCard({
         <div className={css.gridIcon}>
           <EntryIcon name={entry.name} type="dir" size={48} />
         </div>
-        <div className={css.gridName}>{entry.name}</div>
+        <div className={mergeClasses(css.gridName, 'omnistore-clamp-2')}>{entry.name}</div>
         <div className={css.gridMeta}>文件夹 · {formatDate(entry.mtime)}</div>
       </button>
     )
@@ -323,7 +332,7 @@ function GridCard({
         <div className={css.gridIcon}>
           <EntryIcon name={entry.name} type="file" size={48} />
         </div>
-        <div className={css.gridName}>{entry.name}</div>
+        <div className={mergeClasses(css.gridName, 'omnistore-clamp-2')}>{entry.name}</div>
         <div className={css.gridMeta}>
           {formatBytes(entry.size)} · {formatDate(entry.mtime)}
         </div>
