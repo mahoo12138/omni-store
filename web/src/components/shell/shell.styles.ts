@@ -7,9 +7,12 @@ import { layout } from '../../styles/layout'
 export const useShellStyles = makeStyles({
   pageHeader: {
   'display': 'grid',
-  ...shorthands.gap(tokens.spacingVerticalXS),
+  'rowGap': tokens.spacingVerticalXS,
   ...shorthands.margin('0px', '0px', tokens.spacingVerticalXXXL),
   'minWidth': '0px',
+  [media.sm]: {
+    'marginBottom': tokens.spacingVerticalL,
+  },
   // 设置类页面用 24px 标题，与内容之间也只留 24px。
   '&[data-compact]': {
     'marginBottom': tokens.spacingVerticalXXL,
@@ -18,15 +21,44 @@ export const useShellStyles = makeStyles({
   pageHeadline: {
   'display': 'flex',
   'flexWrap': 'wrap',
-  'alignItems': 'baseline',
+  'alignItems': 'flex-start',
   'justifyContent': 'space-between',
   'columnGap': tokens.spacingHorizontalXL,
-  'rowGap': tokens.spacingVerticalS,
+  'rowGap': tokens.spacingVerticalM,
   'minWidth': '0px',
   [media.sm]: {
-    'alignItems': 'flex-start',
+    'alignItems': 'stretch',
     'flexDirection': 'column',
   },
+  },
+  pageHeading: {
+  'display': 'grid',
+  'rowGap': tokens.spacingVerticalXS,
+  'flex': '1 1 auto',
+  'minWidth': '0px',
+  },
+  pageTitleRow: {
+  'display': 'flex',
+  'alignItems': 'center',
+  'justifyContent': 'space-between',
+  'columnGap': tokens.spacingHorizontalM,
+  'rowGap': tokens.spacingVerticalXS,
+  'minWidth': '0px',
+  },
+  pageTitle: {
+  'minWidth': '0px',
+  'overflowWrap': 'anywhere',
+  },
+  pageTitleDefault: {
+  [media.sm]: {
+    'fontSize': tokens.fontSizeHero700,
+    'lineHeight': tokens.lineHeightHero700,
+  },
+  },
+  pageTitleAction: {
+  'display': 'inline-flex',
+  'alignItems': 'center',
+  'flexShrink': 0,
   },
   pageEyebrow: {
   'color': tokens.colorBrandForeground1,
@@ -36,8 +68,15 @@ export const useShellStyles = makeStyles({
   'display': 'flex',
   'flexWrap': 'wrap',
   'alignItems': 'center',
-  'gap': tokens.spacingHorizontalS,
+  'columnGap': tokens.spacingHorizontalS,
+  'rowGap': tokens.spacingVerticalS,
   'flexShrink': 0,
+  // 32px 按钮与 40px 行高的 Title1 顶沿相差 4px，补齐后与标题中心齐平。
+  'paddingTop': tokens.spacingVerticalXS,
+  [media.sm]: {
+    'paddingTop': '0px',
+    'width': '100%',
+  },
   },
   pageDescription: {
   'color': tokens.colorNeutralForeground2,

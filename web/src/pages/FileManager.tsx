@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useState, type DragEvent } from 'react'
-import { ToggleButton } from '@fluentui/react-components'
+import {
+  Menu as FluentMenu,
+  MenuItem,
+  MenuList,
+  MenuPopover,
+  MenuTrigger,
+  SplitButton,
+  ToggleButton,
+  type MenuButtonProps,
+} from '@fluentui/react-components'
 import { useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -38,6 +47,7 @@ import {
   IconEdit,
   IconExternalLink,
   IconFolderPlus,
+  IconFolderUpload,
   IconGrid,
   IconImage,
   IconLink,
@@ -46,6 +56,7 @@ import {
   IconSearch,
   IconScissors,
   IconStar,
+  IconStarFilled,
   IconTrash,
   IconUpload,
 } from '../components/ui/Icon'
@@ -69,6 +80,8 @@ import { getPasteDisabledReason, hasDirectoryPicker, pageRange } from './file-ma
 import { useFileSelection } from './file-manager/useFileSelection'
 import { useFileUpload } from './file-manager/useFileUpload'
 import { joinPath } from '../utils/filePaths'
+import { breakpoints } from '../styles/media'
+import { useMediaQuery } from '../utils/useMediaQuery'
 import { useStyles } from './FileManager.styles'
 
 // /app/sources/$sourceKey（docs/file.png / file-1.png）：
@@ -106,6 +119,7 @@ export function FileManagerPage() {
 
 function FileManagerView({ source, sources }: { source: UserSource; sources: UserSource[] }) {
   const css = useStyles()
+  const isMobile = useMediaQuery(`(max-width: ${breakpoints.sm}px)`)
   const sourceKey = source.key
   const clipboard = useFileClipboard()
   const navigate = useNavigate()
@@ -259,14 +273,18 @@ function FileManagerView({ source, sources }: { source: UserSource; sources: Use
     setPreviewState({ items, index })
   }
 
+  function triggerDownload(entry: FileEntry) {
+    const link = document.createElement('a')
+    link.href = downloadFileUrl(sourceKey, joinPath(currentPath, entry.name))
+    link.click()
+  }
+
   function openOrDownload(entry: FileEntry) {
     if (resolvePreview({ name: entry.name, size: entry.size }) !== 'unsupported') {
       openPreview(entry)
       return
     }
-    const link = document.createElement('a')
-    link.href = downloadFileUrl(sourceKey, joinPath(currentPath, entry.name))
-    link.click()
+    triggerDownload(entry)
   }
 
   function upOne() {
@@ -391,18 +409,14 @@ function FileManagerView({ source, sources }: { source: UserSource; sources: Use
     const entryType: 'file' | 'dir' = entry.type
     const items: MenuOption[] = entry.type === 'dir'
       ? [{ id: 'open', label: '打开', icon: <IconExternalLink size={15} />, onSelect: () => goTo(entry.name) }]
-      : [{ id: 'download', label: '下载', icon: <IconDownload size={15} />, onSelect: () => {
-        const link = document.createElement('a')
-        link.href = downloadFileUrl(sourceKey, joinPath(currentPath, entry.name))
-        link.click()
-      } }]
+      : [{ id: 'download', label: '下载', icon: <IconDownload size={15} />, onSelect: () => triggerDownload(entry) }]
     if (entry.type === 'file' && resolvePreview({ name: entry.name, size: entry.size }) !== 'unsupported') {
       items.unshift({ id: 'preview', label: '预览', icon: <IconImage size={15} />, onSelect: () => openPreview(entry) })
     }
     items.push({
       id: 'favorite',
       label: favoriteForEntry(entry) ? '取消收藏' : '收藏',
-      icon: <IconStar size={15} />,
+      icon: favoriteForEntry(entry) ? <IconStarFilled size={15} className={css.favoriteIconActive} /> : <IconStar size={15} />,
       onSelect: () => toggleFavorite(entry),
     })
     items.push({ id: 'copy', label: '复制', icon: <IconCopy size={15} />, onSelect: () => copyEntries([entry]) })
@@ -412,6 +426,64 @@ function FileManagerView({ source, sources }: { source: UserSource; sources: Use
         { id: 'rename', label: '重命名', icon: <IconEdit size={15} />, onSelect: () => setRenameTarget({ name: entry.name }) },
         { id: 'cut', label: '剪切', icon: <IconScissors size={15} />, onSelect: () => cutEntries([entry]) },
         { id: 'delete', label: '移入回收站', icon: <IconTrash size={15} />, danger: true, onSelect: () => setDeleteTarget({ name: entry.name, type: entry.type }) },
+      )
+    }
+    return items
+  }
+
+  function buildMobileEntryActions(entry: FileEntry): MenuOption[] {
+    if (entry.type === 'unsupported') return []
+    const entryType: 'file' | 'dir' = entry.type
+    const favorited = Boolean(favoriteForEntry(entry))
+    const items: MenuOption[] = []
+
+    if (entry.type === 'file') {
+      if (resolvePreview({ name: entry.name, size: entry.size }) !== 'unsupported') {
+        items.push({ id: 'preview', label: '预览', icon: <IconImage size={16} />, onSelect: () => openPreview(entry) })
+      }
+      items.push({ id: 'download', label: '下载', icon: <IconDownload size={16} />, onSelect: () => triggerDownload(entry) })
+    }
+
+    items.push(
+      {
+        id: 'favorite',
+        label: favorited ? '取消收藏' : '收藏',
+        icon: favorited ? <IconStarFilled size={16} className={css.favoriteIconActive} /> : <IconStar size={16} />,
+        disabled: favoriteMutation.isPending,
+        onSelect: () => toggleFavorite(entry),
+      },
+      { id: 'copy', label: '复制', icon: <IconCopy size={16} />, onSelect: () => copyEntries([entry]) },
+    )
+
+    if (canWrite) {
+      items.push(
+        {
+          id: 'share',
+          label: '创建分享',
+          icon: <IconLink size={16} />,
+          dividerBefore: true,
+          onSelect: () => setShareTarget({ name: entry.name, type: entryType }),
+        },
+        {
+          id: 'rename',
+          label: '重命名',
+          icon: <IconEdit size={16} />,
+          onSelect: () => setRenameTarget({ name: entry.name }),
+        },
+        {
+          id: 'cut',
+          label: '剪切',
+          icon: <IconScissors size={16} />,
+          onSelect: () => cutEntries([entry]),
+        },
+        {
+          id: 'delete',
+          label: '删除',
+          icon: <IconTrash size={16} />,
+          danger: true,
+          dividerBefore: true,
+          onSelect: () => setDeleteTarget({ name: entry.name, type: entry.type }),
+        },
       )
     }
     return items
@@ -542,34 +614,108 @@ function FileManagerView({ source, sources }: { source: UserSource; sources: Use
         onDragLeave={upload.handleDragLeave}
         onDrop={(event) => void upload.handleDrop(event)}
       >
+        {canWrite && (
+          <input
+            ref={upload.fileInput}
+            type="file"
+            multiple
+            hidden
+            disabled={Boolean(runningFileTask)}
+            onChange={(e) => upload.startUpload(
+              e.target.files,
+              upload.folderUploadMode.current ? 'directory' : e.target.files?.length === 1 ? 'file' : 'files',
+            )}
+          />
+        )}
+
         <PageHeader
           title={source.name}
           description={source.description || undefined}
-          actions={
+          titleAction={isMobile ? (
+            <Button
+              variant="ghost"
+              className={css.mobileTrashBtn}
+              onClick={() => navigate({ to: '/app/sources/$sourceKey/trash', params: { sourceKey } })}
+              icon={<IconTrash size={15} />}
+            >
+              回收站
+            </Button>
+          ) : undefined}
+          actions={isMobile ? (
+            canWrite ? (
+              <div className={css.mobileHeaderActions}>
+                <FluentMenu positioning="below-end">
+                  <MenuTrigger disableButtonEnhancement>
+                    {(triggerProps: MenuButtonProps) => (
+                      <SplitButton
+                        appearance="primary"
+                        size="large"
+                        className={css.mobileUploadSplit}
+                        icon={<IconUpload size={16} />}
+                        disabled={Boolean(runningFileTask)}
+                        primaryActionButton={{
+                          className: css.mobileUploadPrimary,
+                          onClick: upload.openFilePicker,
+                        }}
+                        menuButton={{
+                          ...triggerProps,
+                          className: css.mobileUploadMenuBtn,
+                          'aria-label': '更多上传方式',
+                        }}
+                      >
+                        上传文件
+                      </SplitButton>
+                    )}
+                  </MenuTrigger>
+                  <MenuPopover>
+                    <MenuList aria-label="上传方式">
+                      <MenuItem
+                        icon={<IconUpload size={16} />}
+                        disabled={Boolean(runningFileTask)}
+                        onClick={upload.openFilePicker}
+                      >
+                        上传文件
+                      </MenuItem>
+                      <MenuItem
+                        icon={<IconFolderUpload size={16} />}
+                        disabled={Boolean(runningFileTask)}
+                        onClick={upload.openFolderPicker}
+                      >
+                        上传目录
+                      </MenuItem>
+                    </MenuList>
+                  </MenuPopover>
+                </FluentMenu>
+                <Button
+                  variant="secondary"
+                  size="large"
+                  className={css.mobileSecondaryAction}
+                  onClick={() => setMkdirOpen(true)}
+                  disabled={Boolean(runningFileTask)}
+                  icon={<IconFolderPlus size={16} />}
+                >
+                  创建文件夹
+                </Button>
+              </div>
+            ) : undefined
+          ) : (
             <>
               <Button
                 variant="secondary"
-                onClick={() => navigate({ to: '/app/sources/$sourceKey/trash', params: { sourceKey } })} icon={<IconTrash size={14} />}>回收站</Button>
+                onClick={() => navigate({ to: '/app/sources/$sourceKey/trash', params: { sourceKey } })}
+                icon={<IconTrash size={14} />}
+              >
+                回收站
+              </Button>
               {canWrite && (
                 <>
                   <Button onClick={upload.openFilePicker} disabled={Boolean(runningFileTask)} icon={<IconUpload size={14} />}>上传文件</Button>
-                  <Button variant="secondary" onClick={upload.openFolderPicker} disabled={Boolean(runningFileTask)} icon={<IconFolderPlus size={14} />}>上传目录</Button>
+                  <Button variant="secondary" onClick={upload.openFolderPicker} disabled={Boolean(runningFileTask)} icon={<IconFolderUpload size={14} />}>上传目录</Button>
                   <Button variant="secondary" onClick={() => setMkdirOpen(true)} disabled={Boolean(runningFileTask)} icon={<IconFolderPlus size={14} />}>创建文件夹</Button>
-                  <input
-                    ref={upload.fileInput}
-                    type="file"
-                    multiple
-                    hidden
-                    disabled={Boolean(runningFileTask)}
-                    onChange={(e) => upload.startUpload(
-                      e.target.files,
-                      upload.folderUploadMode.current ? 'directory' : e.target.files?.length === 1 ? 'file' : 'files',
-                    )}
-                  />
                 </>
               )}
             </>
-          }
+          )}
         />
 
         {upload.uploadTask && (
@@ -707,21 +853,40 @@ function FileManagerView({ source, sources }: { source: UserSource; sources: Use
                 fileHref={(entry) =>
                   downloadFileUrl(sourceKey, currentPath === '/' ? `/${entry.name}` : `${currentPath}/${entry.name}`)
                 }
+                renderNameSuffix={isMobile ? (entry) => (
+                  favoriteForEntry(entry) ? (
+                    <span className={css.favoriteBadge} aria-hidden="true">
+                      <IconStarFilled size={13} />
+                    </span>
+                  ) : null
+                ) : undefined}
                 renderActions={(entry) => {
                   if (entry.type === 'unsupported') return null
+                  if (isMobile) {
+                    return (
+                      <span className={css.actions}>
+                        <EntryActionsMenu
+                          entryName={entry.name}
+                          iconSize={18}
+                          items={buildMobileEntryActions(entry)}
+                        />
+                      </span>
+                    )
+                  }
+                  const favorited = Boolean(favoriteForEntry(entry))
                   if (entry.type === 'file') {
                     return (
                       <span className={css.actions}>
-                        <Tooltip content={favoriteForEntry(entry) ? '取消收藏' : '收藏'}>
+                        <Tooltip content={favorited ? '取消收藏' : '收藏'}>
                           <button
                             className={css.actionBtn}
-                            aria-label={`${favoriteForEntry(entry) ? '取消收藏' : '收藏'} ${entry.name}`}
-                            aria-pressed={Boolean(favoriteForEntry(entry))}
+                            aria-label={`${favorited ? '取消收藏' : '收藏'} ${entry.name}`}
+                            aria-pressed={favorited}
                             onClick={() => toggleFavorite(entry)}
                             disabled={favoriteMutation.isPending}
-                            style={favoriteForEntry(entry) ? { color: 'var(--colorBrandBackground)' } : undefined}
+                            style={favorited ? { color: 'var(--colorBrandForeground1)' } : undefined}
                           >
-                            <IconStar size={15} />
+                            {favorited ? <IconStarFilled size={15} /> : <IconStar size={15} />}
                           </button>
                         </Tooltip>
                         <Tooltip content="下载">
@@ -785,16 +950,16 @@ function FileManagerView({ source, sources }: { source: UserSource; sources: Use
                   }
                   return (
                     <span className={css.actions}>
-                      <Tooltip content={favoriteForEntry(entry) ? '取消收藏' : '收藏'}>
+                      <Tooltip content={favorited ? '取消收藏' : '收藏'}>
                         <button
                           className={css.actionBtn}
-                          aria-label={`${favoriteForEntry(entry) ? '取消收藏' : '收藏'} ${entry.name}`}
-                          aria-pressed={Boolean(favoriteForEntry(entry))}
+                          aria-label={`${favorited ? '取消收藏' : '收藏'} ${entry.name}`}
+                          aria-pressed={favorited}
                           onClick={() => toggleFavorite(entry)}
                           disabled={favoriteMutation.isPending}
-                          style={favoriteForEntry(entry) ? { color: 'var(--colorBrandBackground)' } : undefined}
+                          style={favorited ? { color: 'var(--colorBrandForeground1)' } : undefined}
                         >
-                          <IconStar size={15} />
+                          {favorited ? <IconStarFilled size={15} /> : <IconStar size={15} />}
                         </button>
                       </Tooltip>
                       <Tooltip content="复制">

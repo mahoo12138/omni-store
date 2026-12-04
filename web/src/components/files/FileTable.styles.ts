@@ -51,6 +51,8 @@ export const useStyles = makeStyles({
   },
   },
   tableWrap: {
+  'width': '100%',
+  'minWidth': '0px',
   'backgroundColor': 'var(--colorNeutralBackground1)',
   ...shorthands.borderWidth('1px'), ...shorthands.borderStyle('solid'), ...shorthands.borderColor('var(--colorNeutralStroke2)'),
   ...shorthands.borderRadius('var(--borderRadiusLarge)'),
@@ -68,15 +70,41 @@ export const useStyles = makeStyles({
   },
   th: {
   'textAlign': 'left',
-  ...shorthands.padding('12px', '16px'),
+  'paddingTop': '12px',
+  'paddingBottom': '12px',
+  'paddingRight': '16px',
   'color': 'var(--colorNeutralForeground2)',
   'fontWeight': 500,
   'fontSize': '13px',
   'borderBottomWidth': '1px', 'borderBottomStyle': 'solid', 'borderBottomColor': 'var(--colorNeutralStroke2)',
   'whiteSpace': 'nowrap',
   [media.lg]: {
-    // 窄屏行内名称单元格左右无内边距，表头跟随对齐。
-    ...shorthands.padding('12px', '0px'),
+    'display': 'flex',
+    'alignItems': 'center',
+    'height': 'auto',
+    'paddingTop': '10px',
+    'paddingBottom': '10px',
+    'paddingRight': '12px',
+  },
+  [media.sm]: {
+    'paddingTop': '8px',
+    'paddingBottom': '8px',
+    'paddingRight': '8px',
+  },
+  },
+  thStandalone: {
+  'paddingLeft': '16px',
+  [media.lg]: {
+    'paddingLeft': '12px',
+  },
+  },
+  thSelectable: {
+  'paddingLeft': '16px',
+  [media.lg]: {
+    'paddingLeft': '12px',
+  },
+  [media.sm]: {
+    'paddingLeft': '4px',
   },
   },
   detailHeading: {
@@ -102,8 +130,15 @@ export const useStyles = makeStyles({
   'paddingRight': '0px',
   'textAlign': 'center',
   [media.lg]: {
+    'display': 'flex',
+    'alignItems': 'center',
+    'justifyContent': 'center',
     'width': '44px',
-    ...shorthands.padding('12px', '0px'),
+    'height': 'auto',
+    ...shorthands.padding('6px', '0px'),
+  },
+  [media.sm]: {
+    ...shorthands.padding('4px', '0px'),
   },
   },
   row: {
@@ -151,10 +186,13 @@ export const useStyles = makeStyles({
   'paddingRight': '0px',
   'textAlign': 'center',
   [media.lg]: {
+    'display': 'flex',
+    'alignItems': 'center',
+    'justifyContent': 'center',
     'width': '44px',
     // Fluent TableCell 的固定高度会打断栅格行的自适应高度，窄屏统一交还给内容。
     'height': 'auto',
-    ...shorthands.padding('12px', '0px'),
+    ...shorthands.padding('8px', '0px'),
   },
   },
   checkboxTarget: {
@@ -168,30 +206,94 @@ export const useStyles = makeStyles({
   },
   },
   nameCell: {
-  ...shorthands.padding('10px', '16px'),
+  'paddingTop': '10px',
+  'paddingBottom': '10px',
+  'paddingRight': '16px',
   'whiteSpace': 'nowrap',
   'color': 'var(--colorNeutralForeground2)',
   [media.lg]: {
     'height': 'auto',
-    ...shorthands.padding('12px', '0px'),
+    'minWidth': '0px',
+    'paddingTop': '10px',
+    'paddingBottom': '10px',
+    'paddingRight': '12px',
+  },
+  [media.sm]: {
+    'paddingRight': '8px',
+  },
+  },
+  nameCellStandalone: {
+  'paddingLeft': '16px',
+  [media.lg]: {
+    'paddingLeft': '12px',
+  },
+  },
+  nameCellSelectable: {
+  'paddingLeft': '16px',
+  [media.lg]: {
+    'paddingLeft': '12px',
+  },
+  [media.sm]: {
+    'paddingLeft': '4px',
   },
   },
   mobileMeta: {
   'display': 'none',
   [media.lg]: {
     'display': 'block',
-    ...shorthands.margin('6px', '0', '0', '32px'),
-    'color': 'var(--colorNeutralForeground2)',
+    'minWidth': '0px',
+    'maxWidth': '100%',
+    ...shorthands.overflow('hidden'),
+    'textOverflow': 'ellipsis',
+    'whiteSpace': 'nowrap',
+    'color': 'var(--colorNeutralForeground3)',
     'fontSize': '12px',
-    'wordBreak': 'normal',
+    'lineHeight': '16px',
+    'fontVariantNumeric': 'tabular-nums',
+  },
+  },
+  nameWrap: {
+  'display': 'flex',
+  'alignItems': 'center',
+  'minWidth': '0px',
+  'columnGap': '12px',
+  [media.sm]: {
+    'columnGap': '10px',
+  },
+  },
+  nameIcon: {
+  'display': 'inline-flex',
+  'alignItems': 'center',
+  'justifyContent': 'center',
+  'flexShrink': 0,
+  },
+  nameContent: {
+  'display': 'flex',
+  'flexDirection': 'column',
+  'minWidth': '0px',
+  'flex': '1 1 0%',
+  [media.lg]: {
+    'rowGap': '3px',
   },
   },
   nameInner: {
   'display': 'flex',
   'alignItems': 'center',
-  ...shorthands.gap('12px'),
+  'columnGap': '6px',
+  'minWidth': '0px',
+  'width': '100%',
+  },
+  nameSuffix: {
+  'display': 'inline-flex',
+  'alignItems': 'center',
+  'flexShrink': 0,
   },
   nameLink: {
+  'minWidth': '0px',
+  'maxWidth': '100%',
+  ...shorthands.overflow('hidden'),
+  'textOverflow': 'ellipsis',
+  'whiteSpace': 'nowrap',
   'color': 'var(--colorNeutralForeground1)',
   'cursor': 'pointer',
   'background': 'none',
@@ -203,11 +305,24 @@ export const useStyles = makeStyles({
   '&:hover': {
     'color': 'var(--colorBrandBackground)',
   },
+  [media.sm]: {
+    'fontWeight': 500,
+  },
   },
   nameStatic: {
+  'minWidth': '0px',
+  'maxWidth': '100%',
+  ...shorthands.overflow('hidden'),
+  'textOverflow': 'ellipsis',
+  'whiteSpace': 'nowrap',
   'color': 'var(--colorNeutralForeground1)',
   },
   nameMuted: {
+  'minWidth': '0px',
+  'maxWidth': '100%',
+  ...shorthands.overflow('hidden'),
+  'textOverflow': 'ellipsis',
+  'whiteSpace': 'nowrap',
   'color': 'var(--colorNeutralForeground2)',
   },
   actionsCell: {
@@ -220,7 +335,10 @@ export const useStyles = makeStyles({
     'alignItems': 'center',
     'justifyContent': 'flex-end',
     'height': 'auto',
-    ...shorthands.padding('12px', '0px'),
+    ...shorthands.padding('10px', '12px', '10px', '0px'),
+  },
+  [media.sm]: {
+    ...shorthands.padding('8px', '4px', '8px', '0px'),
   },
   },
   actions: {

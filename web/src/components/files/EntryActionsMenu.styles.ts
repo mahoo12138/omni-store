@@ -1,4 +1,4 @@
-import { makeStyles, shorthands } from '@fluentui/react-components'
+import { makeStyles, shorthands, tokens } from '@fluentui/react-components'
 import { media } from '../../styles/media'
 
 export const useStyles = makeStyles({
@@ -10,19 +10,24 @@ export const useStyles = makeStyles({
     'height': '28px',
     'background': 'none',
     ...shorthands.borderStyle('none'),
-    ...shorthands.borderRadius('var(--borderRadiusSmall)'),
-    'color': 'var(--colorNeutralForeground2)',
+    ...shorthands.borderRadius(tokens.borderRadiusSmall),
+    'color': tokens.colorNeutralForeground2,
     'cursor': 'pointer',
     'transitionProperty': 'background-color, color',
-    'transitionDuration': 'var(--durationNormal)',
-    'transitionTimingFunction': 'var(--curveDecelerateMax)',
+    'transitionDuration': tokens.durationNormal,
+    'transitionTimingFunction': tokens.curveDecelerateMax,
     '&:hover': {
-      'backgroundColor': 'var(--colorBrandBackground2)',
-      'color': 'var(--colorBrandBackground)',
+      'backgroundColor': tokens.colorBrandBackground2,
+      'color': tokens.colorBrandForeground1,
+    },
+    '&:active': {
+      'backgroundColor': tokens.colorNeutralBackground1Pressed,
+      'color': tokens.colorNeutralForeground1,
     },
     [media.sm]: {
       'width': '44px',
       'height': '44px',
+      ...shorthands.borderRadius(tokens.borderRadiusMedium),
     },
     'flexShrink': 0,
   },

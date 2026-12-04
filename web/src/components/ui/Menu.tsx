@@ -30,6 +30,7 @@ interface MenuProps {
   triggerClassName?: string
   /** 图标触发器的悬停提示；缺省回落到 ariaLabel。 */
   triggerTitle?: string
+  positioning?: ComponentProps<typeof FluentMenu>['positioning']
 }
 
 export function ItemView({ item }: { item: MenuOption }) {
@@ -51,10 +52,10 @@ export function ItemView({ item }: { item: MenuOption }) {
 }
 
 /** 通用下拉菜单：触发器、定位和键盘交互统一交给 Fluent Menu。 */
-export function Menu({ ariaLabel, trigger, items, triggerClassName, triggerTitle }: MenuProps) {
+export function Menu({ ariaLabel, trigger, items, triggerClassName, triggerTitle, positioning }: MenuProps) {
   const css = useStyles()
   return (
-    <FluentMenu>
+    <FluentMenu positioning={positioning}>
       <Tooltip content={triggerTitle ?? ariaLabel}>
         <MenuTrigger>
           <button

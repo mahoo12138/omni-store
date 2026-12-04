@@ -25,6 +25,7 @@ import {
   EditRegular,
   ErrorCircleRegular,
   FolderAddRegular,
+  FolderArrowUpRegular,
   FolderFilled,
   FolderRegular,
   GaugeRegular,
@@ -52,6 +53,7 @@ import {
   ShieldCheckmarkRegular,
   ShieldRegular,
   SignOutRegular,
+  StarFilled,
   StarRegular,
   TagRegular,
   WarningRegular,
@@ -96,6 +98,7 @@ export const IconFile = shim(DocumentRegular)
 export const IconFolder = shim(FolderRegular)
 export const IconFolderFilled = shim(FolderFilled)
 export const IconFolderPlus = shim(FolderAddRegular)
+export const IconFolderUpload = shim(FolderArrowUpRegular)
 export const IconGauge = shim(GaugeRegular)
 export const IconGlobe = shim(GlobeRegular)
 export const IconGrid = shim(GridRegular)
@@ -122,6 +125,7 @@ export const IconSettings = shim(SettingsRegular)
 export const IconShield = shim(ShieldRegular)
 export const IconShieldCheck = shim(ShieldCheckmarkRegular)
 export const IconStar = shim(StarRegular)
+export const IconStarFilled = shim(StarFilled)
 export const IconSync = shim(ArrowSyncRegular)
 export const IconTag = shim(TagRegular)
 // 外观三档：跟随系统用 Fluent 的半明半暗图标，浅色/深色用晴与月。

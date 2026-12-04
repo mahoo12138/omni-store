@@ -23,6 +23,20 @@ describe('PageHeader', () => {
     expect(html).toMatch(/<h1[^>]*>文件管理<\/h1>/)
     expect(html).toContain('新建')
   })
+
+  it('keeps description before actions and renders titleAction beside the heading', () => {
+    const html = renderToStaticMarkup(
+      <PageHeader
+        title="团队文件"
+        description="用于测试读写权限和文件操作"
+        titleAction={<button type="button">回收站</button>}
+        actions={<button type="button">上传文件</button>}
+      />,
+    )
+    expect(html).toMatch(/<h1[^>]*>团队文件<\/h1>/)
+    expect(html.indexOf('回收站')).toBeGreaterThan(html.indexOf('团队文件'))
+    expect(html.indexOf('用于测试读写权限和文件操作')).toBeLessThan(html.indexOf('上传文件'))
+  })
 })
 
 describe('StateView', () => {

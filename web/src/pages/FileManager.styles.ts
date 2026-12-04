@@ -1,7 +1,71 @@
-import { makeStyles, shorthands } from '@fluentui/react-components'
+import { makeStyles, shorthands, tokens } from '@fluentui/react-components'
 import { media } from '../styles/media'
 
 export const useStyles = makeStyles({
+  mobileTrashBtn: {
+  'minWidth': '0px',
+  'height': '36px',
+  ...shorthands.padding('0px', tokens.spacingHorizontalMNudge),
+  'color': tokens.colorNeutralForeground2,
+  'backgroundColor': tokens.colorNeutralBackground2,
+  ...shorthands.border(tokens.strokeWidthThin, 'solid', tokens.colorNeutralStroke2),
+  ...shorthands.borderRadius(tokens.borderRadiusMedium),
+  'fontSize': tokens.fontSizeBase300,
+  'fontWeight': tokens.fontWeightRegular,
+  '&:hover': {
+    'backgroundColor': tokens.colorNeutralBackground2Hover,
+    'color': tokens.colorNeutralForeground1,
+    ...shorthands.borderColor(tokens.colorNeutralStroke1Hover),
+  },
+  },
+  mobileHeaderActions: {
+  'display': 'grid',
+  'gridTemplateColumns': 'minmax(0px, 1.25fr) minmax(0px, 1fr)',
+  'columnGap': tokens.spacingHorizontalS,
+  'width': '100%',
+  'minWidth': '0px',
+  },
+  mobileUploadSplit: {
+  'display': 'flex',
+  'width': '100%',
+  'minWidth': '0px',
+  },
+  mobileUploadPrimary: {
+  'flex': '1 1 0%',
+  'minWidth': '0px',
+  'whiteSpace': 'nowrap',
+  'paddingLeft': tokens.spacingHorizontalM,
+  'paddingRight': tokens.spacingHorizontalM,
+  [media.xs]: {
+    'paddingLeft': tokens.spacingHorizontalS,
+    'paddingRight': tokens.spacingHorizontalS,
+  },
+  },
+  mobileUploadMenuBtn: {
+  'flexShrink': 0,
+  'width': '36px',
+  'minWidth': '36px',
+  'paddingLeft': '0px',
+  'paddingRight': '0px',
+  },
+  mobileSecondaryAction: {
+  'width': '100%',
+  'minWidth': '0px',
+  'paddingLeft': tokens.spacingHorizontalM,
+  'paddingRight': tokens.spacingHorizontalM,
+  [media.xs]: {
+    'paddingLeft': tokens.spacingHorizontalS,
+    'paddingRight': tokens.spacingHorizontalS,
+  },
+  },
+  favoriteBadge: {
+  'display': 'inline-flex',
+  'alignItems': 'center',
+  'color': tokens.colorBrandForeground1,
+  },
+  favoriteIconActive: {
+  'color': tokens.colorBrandForeground1,
+  },
   'dropSurface': {
   'position': 'relative',
   'minHeight': '100%',
