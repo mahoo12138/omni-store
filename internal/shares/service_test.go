@@ -212,6 +212,105 @@ func TestPublicInfoDistinguishesStatesAndExposesSize(t *testing.T) {
 	}
 }
 
+func TestUnlockGlobalShareBruteForceLimitAcrossIPs(t *testing.T) {
+	service, fileService, source, user, _ := newShareTestService(t)
+	if _, _, err := fileService.UploadWithLockTokens(source, "", "secret.txt", strings.NewReader("data"), false, nil, &user.ID); err != nil {
+		t.Fatal(err)
+	}
+	share, err := service.Create(user, CreateInput{SourceKey: source.Key, Path: "/secret.txt", Password: "1234"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	service.limiter.now = func() time.Time { return now }
+	service.limiter.maxGlobalPerShare = 3
+
+	// 合法访客连续成功解锁不应消耗全局失败次数。
+	for i := 1; i <= 5; i++ {
+		if _, _, err := service.Unlock(share.Key, "1234", "198.51.100."+strconv.Itoa(i)); err != nil {
+			t.Fatalf("legitimate unlock %d failed: %v", i, err)
+		}
+	}
+
+	// 来自 3 个不同 IP 的错误密码尝试触发单分享全局冷却。
+	for i := 10; i < 13; i++ {
+		if _, _, err := service.Unlock(share.Key, "0000", "203.0.113."+strconv.Itoa(i)); !errors.Is(err, ErrPassword) {
+			t.Fatalf("expected ErrPassword for bad password from IP %d, got %v", i, err)
+		}
+	}
+
+	// 第 4 个全新 IP 即使提交正确密码，在冷却窗口内也必须被拦截。
+	if _, _, err := service.Unlock(share.Key, "1234", "203.0.113.99"); !errors.Is(err, ErrPassword) {
+		t.Fatalf("expected global share cooldown to block 4th IP, got %v", err)
+	}
+
+	// 窗口过期后自动解除冷却。
+	now = now.Add(unlockWindow + time.Second)
+	if _, _, err := service.Unlock(share.Key, "1234", "203.0.113.99"); err != nil {
+		t.Fatalf("expected unlock to recover after window expiry, got %v", err)
+	}
+}
+
+func TestShareInvalidatedWhenCreatorDisabledOrPermissionRevoked(t *testing.T) {
+	service, fileService, source, user, root := newShareTestService(t)
+	if err := os.Mkdir(filepath.Join(root, "team"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fileService.UploadWithLockTokens(source, "team", "doc.txt", strings.NewReader("confidential"), false, nil, &user.ID); err != nil {
+		t.Fatal(err)
+	}
+	share, err := service.Create(user, CreateInput{SourceKey: source.Key, Path: "/team", Password: "pass"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := service.Unlock(share.Key, "pass", "198.51.100.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := service.Resolve(share.Key, token, "doc.txt"); err != nil {
+		t.Fatalf("expected active share resolve to succeed: %v", err)
+	}
+
+	// 1. 管理员禁用创建者后，已有分享（即使持有效解锁 Cookie）应立即失效。
+	userSvc := users.NewService(service.db)
+	if err := userSvc.SetDisabled(user.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.PublicInfo(share.Key, token); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("disabled creator PublicInfo error=%v want ErrNotFound", err)
+	}
+	if _, _, err := service.Unlock(share.Key, "pass", "198.51.100.2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("disabled creator Unlock error=%v want ErrNotFound", err)
+	}
+	if _, _, _, err := service.Resolve(share.Key, token, "doc.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("disabled creator Resolve error=%v want ErrNotFound", err)
+	}
+
+	// 恢复启用后可再次访问。
+	if err := userSvc.SetDisabled(user.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := service.Resolve(share.Key, token, "doc.txt"); err != nil {
+		t.Fatalf("re-enabled creator Resolve failed: %v", err)
+	}
+
+	// 2. 收回创建者访问策略后，历史分享应立即失效。
+	policies, err := service.sources.ListPolicies()
+	if err != nil || len(policies) == 0 {
+		t.Fatalf("list policies: %v len=%d", err, len(policies))
+	}
+	if err := service.sources.DeletePolicy(policies[0].Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.PublicInfo(share.Key, token); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoked policy PublicInfo error=%v want ErrNotFound", err)
+	}
+	if _, _, _, err := service.Resolve(share.Key, token, "doc.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoked policy Resolve error=%v want ErrNotFound", err)
+	}
+}
+
 func newShareTestService(t *testing.T) (*Service, *files.Service, *models.StorageSource, *models.User, string) {
 	t.Helper()
 	base := t.TempDir()

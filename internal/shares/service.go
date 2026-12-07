@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	accessCookiePrefix   = "omnistore_share_access_"
-	unlockWindow         = 15 * time.Minute
-	unlockMaxPerShare    = 10
-	unlockMaxPerIP       = 50
-	unlockMaxTrackedKeys = 4096
-	unlockSweepInterval  = time.Minute
+	accessCookiePrefix      = "omnistore_share_access_"
+	unlockWindow            = 15 * time.Minute
+	unlockMaxPerShare       = 10
+	unlockMaxPerIP          = 50
+	unlockMaxGlobalPerShare = 30
+	unlockMaxTrackedKeys    = 4096
+	unlockSweepInterval     = time.Minute
 )
 
 // AccessCookieName 为每个分享使用独立 Cookie，避免解锁另一个分享时覆盖现有会话。
@@ -64,6 +65,8 @@ type Share struct {
 	LastAccessedAt  *time.Time `json:"last_accessed_at,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 	URL             string     `json:"url"`
+	creatorRole     string
+	creatorDisabled bool
 }
 
 type PublicInfo struct {
@@ -98,15 +101,17 @@ type unlockLimitEntry struct {
 }
 
 type unlockLimiter struct {
-	mu          sync.Mutex
-	window      time.Duration
-	maxPerShare int
-	maxPerIP    int
-	maxKeys     int
-	byShare     map[unlockLimitKey]unlockLimitEntry
-	byIP        map[string]unlockLimitEntry
-	lastSweep   time.Time
-	now         func() time.Time
+	mu                sync.Mutex
+	window            time.Duration
+	maxPerShare       int
+	maxPerIP          int
+	maxGlobalPerShare int
+	maxKeys           int
+	byShare           map[unlockLimitKey]unlockLimitEntry
+	byIP              map[string]unlockLimitEntry
+	byGlobalShare     map[int64]unlockLimitEntry
+	lastSweep         time.Time
+	now               func() time.Time
 }
 
 type Service struct {
@@ -121,9 +126,11 @@ type Service struct {
 }
 
 func NewService(db *sql.DB, srcSvc *sources.Service, fileSvc *files.Service, publicURL string) *Service {
+	limiter := newUnlockLimiter(unlockWindow, unlockMaxPerShare, unlockMaxPerIP, unlockMaxTrackedKeys)
+	limiter.maxGlobalPerShare = unlockMaxGlobalPerShare
 	return &Service{
 		db: db, sources: srcSvc, files: fileSvc, publicURL: strings.TrimRight(publicURL, "/"),
-		limiter: newUnlockLimiter(unlockWindow, unlockMaxPerShare, unlockMaxPerIP, unlockMaxTrackedKeys),
+		limiter: limiter,
 	}
 }
 
@@ -272,6 +279,7 @@ func (s *Service) Unlock(key, password, limiterKey string) (string, time.Time, e
 		return "", time.Time{}, ErrPassword
 	}
 	if !share.Protected || !auth.VerifyPassword(passwordHash, password) {
+		s.limiter.recordGlobalFailure(share.ID)
 		return "", time.Time{}, ErrPassword
 	}
 	now := time.Now().UTC()
@@ -317,6 +325,11 @@ func (s *Service) Resolve(key, sessionToken, childPath string) (*Share, *models.
 	if err != nil || src.IsDisabled {
 		return nil, nil, "", ErrNotFound
 	}
+	if child != "" {
+		if err := s.verifyCreatorAccess(share, relPath); err != nil {
+			return nil, nil, "", err
+		}
+	}
 	return share, src, relPath, nil
 }
 
@@ -348,7 +361,7 @@ func (s *Service) ReserveDownload(shareID int64) error {
 func (s *Service) Files() *files.Service { return s.files }
 
 const shareSelect = `SELECT fs.id, fs.share_key, fs.storage_source_id, s.key, s.name, fs.relative_path,
-  fs.entry_type, fs.created_by_user_id, u.display_name, fs.password_hash IS NOT NULL, fs.expires_at,
+  fs.entry_type, fs.created_by_user_id, u.display_name, u.role, u.is_disabled, fs.password_hash IS NOT NULL, fs.expires_at,
   fs.max_downloads, fs.download_count, fs.trash_key IS NOT NULL, fs.last_accessed_at, fs.created_at
   FROM file_shares fs JOIN storage_sources s ON s.id = fs.storage_source_id
   JOIN users u ON u.id = fs.created_by_user_id`
@@ -358,7 +371,8 @@ type rowScanner interface{ Scan(...any) error }
 func scanShare(row rowScanner, publicURL string) (*Share, error) {
 	share := &Share{}
 	if err := row.Scan(&share.ID, &share.Key, &share.SourceID, &share.SourceKey, &share.SourceName,
-		&share.RelativePath, &share.EntryType, &share.CreatedByUserID, &share.CreatedByName, &share.Protected,
+		&share.RelativePath, &share.EntryType, &share.CreatedByUserID, &share.CreatedByName,
+		&share.creatorRole, &share.creatorDisabled, &share.Protected,
 		&share.ExpiresAt, &share.MaxDownloads, &share.DownloadCount, &share.InTrash,
 		&share.LastAccessedAt, &share.CreatedAt); err != nil {
 		return nil, err
@@ -366,6 +380,35 @@ func scanShare(row rowScanner, publicURL string) (*Share, error) {
 	share.Name = path.Base(share.RelativePath)
 	share.URL = publicURL + "/s/" + share.Key
 	return share, nil
+}
+
+// verifyCreatorAccess 实时核查分享创建者未被禁用且仍对该存储源及目标路径保留读取权限。
+// 当管理员禁用用户或回收访问策略后，其历史分享立即失效且对外统一返回 ErrNotFound。
+func (s *Service) verifyCreatorAccess(share *Share, targetRelPath string) error {
+	if share == nil || share.creatorDisabled {
+		return ErrNotFound
+	}
+	creator := &models.User{
+		ID:         share.CreatedByUserID,
+		Role:       share.creatorRole,
+		IsDisabled: share.creatorDisabled,
+	}
+	var (
+		allowed bool
+		err     error
+	)
+	if share.EntryType == files.TypeDir {
+		allowed, err = s.sources.CanReadSubtree(creator, share.SourceKey, targetRelPath)
+	} else {
+		allowed, err = s.sources.CanReadPath(creator, share.SourceKey, targetRelPath)
+	}
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Service) get(key string) (*Share, error) {
@@ -382,11 +425,17 @@ func (s *Service) getActive(key string) (*Share, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return share, err
+	if err != nil {
+		return nil, err
+	}
+	if err := s.verifyCreatorAccess(share, share.RelativePath); err != nil {
+		return nil, err
+	}
+	return share, nil
 }
 
 // getForPublic 在 getActive 的基础上区分过期与次数耗尽，供公开信息页展示明确状态。
-// 目标被删除、进入回收站或存储源不可用时仍返回 ErrNotFound，不泄露内部细节。
+// 目标被删除、进入回收站、存储源不可用或创建者已禁用/撤权时仍返回 ErrNotFound，不泄露内部细节。
 func (s *Service) getForPublic(key string) (*Share, error) {
 	share, err := scanShare(s.db.QueryRow(shareSelect+` WHERE fs.share_key = ? AND fs.trash_key IS NULL`, key), s.publicURL)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -397,6 +446,9 @@ func (s *Service) getForPublic(key string) (*Share, error) {
 	}
 	if src, srcErr := s.sources.GetByID(share.SourceID); srcErr != nil || src.IsDisabled {
 		return nil, ErrNotFound
+	}
+	if err := s.verifyCreatorAccess(share, share.RelativePath); err != nil {
+		return nil, err
 	}
 	now := time.Now().UTC()
 	if share.ExpiresAt != nil && !share.ExpiresAt.After(now) {
@@ -444,10 +496,15 @@ func (s *Service) validSession(shareID int64, token string) (bool, error) {
 }
 
 func newUnlockLimiter(window time.Duration, maxPerShare, maxPerIP, maxKeys int) unlockLimiter {
+	maxGlobal := maxPerShare * 3
+	if maxGlobal <= 0 {
+		maxGlobal = unlockMaxGlobalPerShare
+	}
 	return unlockLimiter{
-		window: window, maxPerShare: maxPerShare, maxPerIP: maxPerIP, maxKeys: maxKeys,
+		window: window, maxPerShare: maxPerShare, maxPerIP: maxPerIP, maxGlobalPerShare: maxGlobal, maxKeys: maxKeys,
 		byShare: make(map[unlockLimitKey]unlockLimitEntry), byIP: make(map[string]unlockLimitEntry),
-		now: time.Now,
+		byGlobalShare: make(map[int64]unlockLimitEntry),
+		now:           time.Now,
 	}
 }
 
@@ -465,6 +522,14 @@ func (l *unlockLimiter) allow(ip string, shareID int64) bool {
 	if l.lastSweep.IsZero() || !now.Before(l.lastSweep.Add(unlockSweepInterval)) {
 		l.sweep(cutoff)
 		l.lastSweep = now
+	}
+
+	if l.maxGlobalPerShare > 0 {
+		globalEntry := pruneUnlockEntry(l.byGlobalShare[shareID], cutoff)
+		l.storeGlobalShare(shareID, globalEntry)
+		if len(globalEntry.attempts) >= l.maxGlobalPerShare {
+			return false
+		}
 	}
 
 	ipEntry := pruneUnlockEntry(l.byIP[ip], cutoff)
@@ -491,6 +556,33 @@ func (l *unlockLimiter) allow(ip string, shareID int64) bool {
 	l.byIP[ip] = ipEntry
 	l.byShare[key] = shareEntry
 	return true
+}
+
+// recordGlobalFailure 记入单分享跨 IP 的全局失败次数，达到上限后触发窗口期锁定以防代理池爆破；
+// 仅在密码错误时记录，避免大量合法访客解锁同一分享时触发误封。
+func (l *unlockLimiter) recordGlobalFailure(shareID int64) {
+	if l.maxGlobalPerShare <= 0 {
+		return
+	}
+	now := l.now()
+	cutoff := now.Add(-l.window)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.byGlobalShare == nil {
+		l.byGlobalShare = make(map[int64]unlockLimitEntry)
+	}
+	if l.lastSweep.IsZero() || !now.Before(l.lastSweep.Add(unlockSweepInterval)) {
+		l.sweep(cutoff)
+		l.lastSweep = now
+	}
+	entry := pruneUnlockEntry(l.byGlobalShare[shareID], cutoff)
+	if _, exists := l.byGlobalShare[shareID]; !exists && len(l.byGlobalShare) >= l.maxKeys {
+		l.evictOldestGlobalShare()
+	}
+	entry.attempts = append(entry.attempts, now)
+	entry.lastSeen = now
+	l.byGlobalShare[shareID] = entry
 }
 
 func pruneUnlockEntry(entry unlockLimitEntry, cutoff time.Time) unlockLimitEntry {
@@ -520,12 +612,23 @@ func (l *unlockLimiter) storeShare(key unlockLimitKey, entry unlockLimitEntry) {
 	l.byShare[key] = entry
 }
 
+func (l *unlockLimiter) storeGlobalShare(shareID int64, entry unlockLimitEntry) {
+	if len(entry.attempts) == 0 {
+		delete(l.byGlobalShare, shareID)
+		return
+	}
+	l.byGlobalShare[shareID] = entry
+}
+
 func (l *unlockLimiter) sweep(cutoff time.Time) {
 	for ip, entry := range l.byIP {
 		l.storeIP(ip, pruneUnlockEntry(entry, cutoff))
 	}
 	for key, entry := range l.byShare {
 		l.storeShare(key, pruneUnlockEntry(entry, cutoff))
+	}
+	for shareID, entry := range l.byGlobalShare {
+		l.storeGlobalShare(shareID, pruneUnlockEntry(entry, cutoff))
 	}
 }
 
@@ -551,5 +654,19 @@ func (l *unlockLimiter) evictOldestShare() {
 	}
 	if !first {
 		delete(l.byShare, oldestKey)
+	}
+}
+
+func (l *unlockLimiter) evictOldestGlobalShare() {
+	var oldestKey int64
+	var oldest time.Time
+	first := true
+	for key, entry := range l.byGlobalShare {
+		if first || entry.lastSeen.Before(oldest) {
+			oldestKey, oldest, first = key, entry.lastSeen, false
+		}
+	}
+	if !first {
+		delete(l.byGlobalShare, oldestKey)
 	}
 }
