@@ -28,7 +28,12 @@ import (
 	"github.com/omni-store/omnistore/internal/sources"
 )
 
-const xmlNamespace = "http://s3.amazonaws.com/doc/2006-03-01/"
+const (
+	xmlNamespace = "http://s3.amazonaws.com/doc/2006-03-01/"
+	// 单对象 GET/HEAD 未命中 ETag 缓存时，仅对 <= 64 MiB 文件同步计算 MD5 并写入缓存；
+	// 更大外部文件与 ListObjectsV2 热路径严禁同步全量读盘，统一回退到基于 size+mtime 的稳定 ETag。
+	maxSyncETagReadBytes = 64 << 20
+)
 
 type Handler struct {
 	credentials *Credentials
@@ -310,6 +315,11 @@ func (h *Handler) listObjectsV2(w http.ResponseWriter, r *http.Request, src *mod
 		h.writeFileError(w, r, err, src.Key)
 		return
 	}
+	cachedETags, cacheErr := h.multipart.ObjectETagMap(src.ID)
+	if cacheErr != nil {
+		h.logger.Warn("批量读取 S3 ETag 缓存失败，将回退元数据 ETag", "err", cacheErr, "storage_source_id", src.ID)
+		cachedETags = nil
+	}
 	result := listBucketResult{
 		XMLNS: xmlNamespace, Name: src.Key, Prefix: prefix, MaxKeys: maxKeys,
 		Delimiter: delimiter, ContinuationToken: continuationToken, StartAfter: startAfter,
@@ -342,10 +352,7 @@ func (h *Handler) listObjectsV2(w http.ResponseWriter, r *http.Request, src *mod
 			commonSeen[displayPrefix] = true
 			result.CommonPrefixes = append(result.CommonPrefixes, commonPrefix{Prefix: encodeS3Value(displayPrefix, encodingType)})
 		} else {
-			etag, err := h.objectETag(src, entry.Key, entry.Size, entry.MTime)
-			if err != nil {
-				continue
-			}
+			etag := resolveListETag(cachedETags, entry.Key, entry.Size, entry.MTime)
 			result.Contents = append(result.Contents, object{
 				Key: encodeS3Value(entry.Key, encodingType), LastModified: entry.MTime.UTC(),
 				ETag: etag, Size: entry.Size, StorageClass: "STANDARD",
@@ -393,15 +400,22 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, src *models.
 		return
 	}
 	if !known {
-		etag, err = etagReader(f)
-	}
-	if err != nil {
-		h.writeError(w, r, http.StatusInternalServerError, "InternalError", "计算对象 ETag 失败", key)
-		return
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		h.writeError(w, r, http.StatusInternalServerError, "InternalError", "读取对象失败", key)
-		return
+		if info.Size() <= maxSyncETagReadBytes {
+			etag, err = etagReader(f)
+			if err != nil {
+				h.writeError(w, r, http.StatusInternalServerError, "InternalError", "计算对象 ETag 失败", key)
+				return
+			}
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				h.writeError(w, r, http.StatusInternalServerError, "InternalError", "读取对象失败", key)
+				return
+			}
+			if cacheErr := h.multipart.RememberObjectETag(src.ID, key, etag, info.Size(), info.ModTime()); cacheErr != nil {
+				h.logger.Warn("缓存 S3 对象 ETag 失败", "err", cacheErr, "storage_source_id", src.ID, "key", key)
+			}
+		} else {
+			etag = metadataETag(key, info.Size(), info.ModTime())
+		}
 	}
 	contentType := mime.TypeByExtension(strings.ToLower(path.Ext(key)))
 	forceAttachment := false
@@ -521,7 +535,11 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, authenticate
 		w.Header().Set(chunked.checksumName, chunked.trailerValue)
 	}
 	w.WriteHeader(http.StatusOK)
-	if err := h.multipart.ForgetObjectETag(src.ID, key); err != nil {
+	if entry, statErr := h.files.Stat(src, key); statErr == nil && entry.Type == files.TypeFile {
+		if err := h.multipart.RememberObjectETag(src.ID, key, etag, entry.Size, entry.MTime); err != nil {
+			h.logger.Warn("写入 S3 对象 ETag 缓存失败", "err", err, "storage_source_id", src.ID, "key", key)
+		}
+	} else if err := h.multipart.ForgetObjectETag(src.ID, key); err != nil {
 		h.logger.Warn("清理旧 S3 Multipart ETag 失败", "err", err, "storage_source_id", src.ID, "key", key)
 	}
 	h.logMutation(r, authenticated.User, "put_object", src, key, audit.StatusSuccess, "")
@@ -628,19 +646,17 @@ func (h *Handler) authorizeDeleteItem(user *models.User, src *models.StorageSour
 	return err == nil && allowed
 }
 
-func (h *Handler) objectETag(src *models.StorageSource, key string, size int64, mtime time.Time) (string, error) {
-	if etag, known, err := h.multipart.ObjectETag(src.ID, key, size, mtime); err != nil {
-		return "", err
-	} else if known {
-		return etag, nil
+func resolveListETag(cached map[string]CachedObjectETag, key string, size int64, mtime time.Time) string {
+	if item, ok := cached[key]; ok && item.Size == size && item.MTimeUnixNano == mtime.UnixNano() && item.ETag != "" {
+		return item.ETag
 	}
-	f, _, unlock, err := h.files.OpenForRead(src, key)
-	if err != nil {
-		return "", err
-	}
-	defer unlock()
-	defer f.Close()
-	return etagReader(f)
+	return metadataETag(key, size, mtime)
+}
+
+// metadataETag 基于对象元数据生成稳定的引号 ETag，避免列表热路径同步全量读盘。
+func metadataETag(key string, size int64, mtime time.Time) string {
+	sum := md5.Sum([]byte(fmt.Sprintf("omnistore:meta:v1:%d:%d:%s", size, mtime.UnixNano(), key)))
+	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 
 func etagReader(r io.Reader) (string, error) {

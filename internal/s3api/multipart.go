@@ -465,7 +465,14 @@ func (s *MultipartStore) Complete(userID int64, src *models.StorageSource, objec
 	return etag, total, nil
 }
 
-// RememberObjectETag 保存 Multipart 完成后的非普通 MD5 ETag。
+// CachedObjectETag 是 s3_object_etags 表中的持久化对象 ETag 缓存项。
+type CachedObjectETag struct {
+	ETag          string
+	Size          int64
+	MTimeUnixNano int64
+}
+
+// RememberObjectETag 保存对象（普通 PUT、Multipart 或首次读取）的持久化 ETag 及 size+mtime 校验指纹。
 func (s *MultipartStore) RememberObjectETag(storageSourceID int64, objectKey, etag string, size int64, mtime time.Time) error {
 	_, err := s.db.Exec(`INSERT INTO s3_object_etags
 	  (storage_source_id, object_key, etag, size, mtime_unix_nano, updated_at) VALUES (?, ?, ?, ?, ?, ?)
@@ -473,6 +480,26 @@ func (s *MultipartStore) RememberObjectETag(storageSourceID int64, objectKey, et
     mtime_unix_nano = excluded.mtime_unix_nano, updated_at = excluded.updated_at`,
 		storageSourceID, objectKey, etag, size, mtime.UnixNano(), s.now().UTC())
 	return err
+}
+
+// ObjectETagMap 批量读取指定存储源下已缓存的对象 ETag，供 ListObjectsV2 在不读盘的前提下 O(1) 命中。
+func (s *MultipartStore) ObjectETagMap(storageSourceID int64) (map[string]CachedObjectETag, error) {
+	rows, err := s.db.Query(`SELECT object_key, etag, size, mtime_unix_nano FROM s3_object_etags
+  WHERE storage_source_id = ?`, storageSourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]CachedObjectETag)
+	for rows.Next() {
+		var key string
+		var item CachedObjectETag
+		if err := rows.Scan(&key, &item.ETag, &item.Size, &item.MTimeUnixNano); err != nil {
+			return nil, err
+		}
+		out[key] = item
+	}
+	return out, rows.Err()
 }
 
 // ObjectETag 返回仍与物理文件 size + mtime 匹配的 Multipart ETag。

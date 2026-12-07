@@ -379,3 +379,61 @@ func TestS3GetObjectIsolatesActiveContentAndSetsSecurityHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestS3ListObjectsV2UsesCachedETagWithoutReadingDiskPayloads(t *testing.T) {
+	f := newS3Fixture(t)
+
+	// 1. 普通 PUT 上传的对象应自动持久化真实 MD5 ETag，并在 ListObjectsV2 中命中返回。
+	putResp := perform(f.handler, f.signedRequest(t, http.MethodPut, "http://s3.test/"+f.bucket+"/cached.txt", []byte("hello cached")))
+	if putResp.Code != http.StatusOK {
+		t.Fatalf("PUT status=%d body=%s", putResp.Code, putResp.Body.String())
+	}
+	wantCachedETag := putResp.Header().Get("ETag")
+	if wantCachedETag == "" {
+		t.Fatal("PUT did not return ETag")
+	}
+
+	// 2. 外部落盘且不可读（0000 权限）的文件：ListObjectsV2 绝不应尝试打开正文，应直接回退元数据 ETag。
+	extPath := filepath.Join(f.root, "external-noread.bin")
+	if err := os.WriteFile(extPath, []byte("unreadable-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(extPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(extPath, 0o600) })
+
+	listResp := perform(f.handler, f.signedRequest(t, http.MethodGet, "http://s3.test/"+f.bucket+"?list-type=2", nil))
+	if listResp.Code != http.StatusOK {
+		t.Fatalf("LIST status=%d body=%s", listResp.Code, listResp.Body.String())
+	}
+	var listed listBucketResult
+	if err := xml.Unmarshal(listResp.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	byKey := make(map[string]object, len(listed.Contents))
+	for _, item := range listed.Contents {
+		byKey[item.Key] = item
+	}
+	if got := byKey["cached.txt"].ETag; got != wantCachedETag {
+		t.Fatalf("cached.txt ETag=%q want %q", got, wantCachedETag)
+	}
+	if ext, ok := byKey["external-noread.bin"]; !ok || len(ext.ETag) < 34 || !strings.HasPrefix(ext.ETag, `"`) {
+		t.Fatalf("external-noread.bin should be listed via metadata ETag without opening file, got %+v", byKey)
+	}
+
+	// 3. 外部改动已缓存文件后（size 变化），旧缓存 ETag 自动失效。
+	if err := os.WriteFile(filepath.Join(f.root, "cached.txt"), []byte("externally mutated content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listResp2 := perform(f.handler, f.signedRequest(t, http.MethodGet, "http://s3.test/"+f.bucket+"?list-type=2", nil))
+	var listed2 listBucketResult
+	if err := xml.Unmarshal(listResp2.Body.Bytes(), &listed2); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range listed2.Contents {
+		if item.Key == "cached.txt" && item.ETag == wantCachedETag {
+			t.Fatalf("stale cached ETag %q was returned after external file mutation", item.ETag)
+		}
+	}
+}
