@@ -12,10 +12,27 @@ import (
 	"github.com/omni-store/omnistore/internal/auth"
 )
 
-// Linux 敏感目录黑名单（README §10.5）。
+// 系统敏感目录黑名单（覆盖 Linux、macOS 关键系统目录，README §10.5）。
 var sensitiveDirs = []string{
 	"/etc", "/boot", "/proc", "/sys", "/dev", "/run",
 	"/var", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+	"/root", "/lost+found", "/snap",
+	"/private/etc", "/private/var/root", "/private/var/db", "/private/var/run",
+	"/System", "/Library", "/Applications", "/cores",
+}
+
+// Windows 常见系统敏感目录前缀（小写规范化比对）。
+var windowsSensitiveDirs = []string{
+	"c:/windows", "c:/program files", "c:/program files (x86)", "c:/programdata",
+}
+
+// 用户宿主敏感配置目录名（任意路径段命中即拒绝挂载）。
+var sensitiveHiddenSegments = map[string]bool{
+	".ssh":    true,
+	".gnupg":  true,
+	".aws":    true,
+	".kube":   true,
+	".docker": true,
 }
 
 // pathContains 判断 child 是否等于 parent 或位于 parent 之下。
@@ -33,10 +50,49 @@ func pathContains(parent, child string) bool {
 	return strings.HasPrefix(c, p+string(filepath.Separator))
 }
 
+func isSensitiveSystemPath(real string) (string, bool) {
+	slashReal := filepath.ToSlash(real)
+	for _, s := range sensitiveDirs {
+		if slashReal == s || strings.HasPrefix(slashReal, s+"/") {
+			return s, true
+		}
+	}
+	if runtime.GOOS == "windows" {
+		lower := strings.ToLower(slashReal)
+		for _, s := range windowsSensitiveDirs {
+			if lower == s || strings.HasPrefix(lower, s+"/") {
+				return s, true
+			}
+		}
+	}
+	for _, seg := range strings.Split(slashReal, "/") {
+		if sensitiveHiddenSegments[strings.ToLower(seg)] {
+			return seg, true
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		realHome := home
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			realHome = r
+		}
+		// 禁止直接将整个用户主目录作为存储源根挂载（允许其下显式业务子目录）。
+		if filepath.Clean(real) == filepath.Clean(realHome) {
+			return realHome, true
+		}
+	}
+	return "", false
+}
+
 // ValidateRootPath 执行新建存储源的全部路径安全校验（README §10.5）。
 // 返回解析符号链接后的真实绝对路径。
 // existingRoots 是已有存储源的 root_path 列表，用于防重叠。
 func ValidateRootPath(input, dataDir string, existingRoots []string) (string, error) {
+	return ValidateRootPathWithAllowed(input, dataDir, existingRoots, nil)
+}
+
+// ValidateRootPathWithAllowed 在 ValidateRootPath 基础上支持可选的允许挂载根目录白名单。
+// 当 allowedRoots 非空时，目标真实路径必须位于至少一个白名单根目录下。
+func ValidateRootPathWithAllowed(input, dataDir string, existingRoots, allowedRoots []string) (string, error) {
 	if strings.TrimSpace(input) == "" {
 		return "", fmt.Errorf("root_path 不能为空")
 	}
@@ -63,12 +119,14 @@ func ValidateRootPath(input, dataDir string, existingRoots []string) (string, er
 		return "", fmt.Errorf("禁止挂载根目录")
 	}
 
-	// 禁止挂载系统敏感目录（本身或其子目录）。
-	slashReal := filepath.ToSlash(real)
-	for _, s := range sensitiveDirs {
-		if slashReal == s || strings.HasPrefix(slashReal, s+"/") {
-			return "", fmt.Errorf("禁止挂载系统敏感目录: %s", s)
-		}
+	// 若配置了允许挂载根目录白名单，强制校验目标路径位于白名单根内。
+	if err := checkAllowedSourceRoots(real, allowedRoots); err != nil {
+		return "", err
+	}
+
+	// 禁止挂载系统敏感目录（本身或其子目录）与宿主凭据目录。
+	if blocked, ok := isSensitiveSystemPath(real); ok {
+		return "", fmt.Errorf("禁止挂载系统敏感目录: %s", blocked)
 	}
 
 	// 禁止与系统数据目录本身、父目录或子目录重叠（README §5.2）。
@@ -92,6 +150,33 @@ func ValidateRootPath(input, dataDir string, existingRoots []string) (string, er
 		return "", err
 	}
 	return real, nil
+}
+
+func checkAllowedSourceRoots(real string, allowedRoots []string) error {
+	cleaned := make([]string, 0, len(allowedRoots))
+	for _, raw := range allowedRoots {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = resolved
+		}
+		cleaned = append(cleaned, filepath.Clean(abs))
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	for _, root := range cleaned {
+		if pathContains(root, real) {
+			return nil
+		}
+	}
+	return fmt.Errorf("存储源路径不在允许挂载的根目录白名单内")
 }
 
 // writePrecheck 执行读写预检（README §10.5）：

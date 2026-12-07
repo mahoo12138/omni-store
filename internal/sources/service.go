@@ -46,16 +46,22 @@ var DefaultExcludePatterns = []string{
 
 // Service 提供存储源管理能力。
 type Service struct {
-	db      *sql.DB
-	rdb     *sql.DB
-	dataDir string
-	rootsMu sync.RWMutex
-	roots   map[int64]*cachedSourceRoot
+	db           *sql.DB
+	rdb          *sql.DB
+	dataDir      string
+	allowedRoots []string
+	rootsMu      sync.RWMutex
+	roots        map[int64]*cachedSourceRoot
 }
 
 // NewService 创建存储源服务。dataDir 用于路径安全校验。
 func NewService(db *sql.DB, dataDir string) *Service {
 	return &Service{db: db, dataDir: dataDir}
+}
+
+// SetAllowedRoots 配置可选的存储源挂载根目录白名单。
+func (s *Service) SetAllowedRoots(roots []string) {
+	s.allowedRoots = append([]string(nil), roots...)
 }
 
 // SetReadDB 注入只读连接池，供高频存储源元数据与排除规则查询使用。
@@ -126,7 +132,7 @@ func (s *Service) CreateWithInitializer(in CreateInput, initialize CreateInitial
 	if err != nil {
 		return nil, err
 	}
-	realPath, err := ValidateRootPath(in.RootPath, s.dataDir, existing)
+	realPath, err := ValidateRootPathWithAllowed(in.RootPath, s.dataDir, existing, s.allowedRoots)
 	if err != nil {
 		return nil, err
 	}
@@ -386,7 +392,7 @@ func (s *Service) UpdateRootPath(key, newRoot string) (*models.StorageSource, er
 			filtered = append(filtered, path)
 		}
 	}
-	realPath, err := ValidateRootPath(newRoot, s.dataDir, filtered)
+	realPath, err := ValidateRootPathWithAllowed(newRoot, s.dataDir, filtered, s.allowedRoots)
 	if err != nil {
 		return nil, err
 	}

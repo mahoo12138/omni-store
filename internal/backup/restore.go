@@ -68,6 +68,15 @@ type restoreManifest struct {
 const minSupportedFormatVersion = 2
 const maxSupportedFormatVersion = 3
 
+var (
+	// 备份恢复防 Zip Bomb 解压上限（包内变量便于测试注入小阈值验证拦截逻辑）。
+	maxRestoreEntries       = 256
+	maxRestoreManifestBytes = int64(4) << 20  // 4 MiB（manifest / effective-config / RESTORE.md）
+	maxRestoreKeyFileBytes  = int64(1) << 20  // 1 MiB（单个密钥文件）
+	maxRestoreDatabaseBytes = int64(4) << 30  // 4 GiB（SQLite 快照）
+	maxRestoreTotalBytes    = int64(5) << 30  // 5 GiB（单次恢复解压总上限）
+)
+
 // Restore 执行离线恢复。db 必须已经关闭（CLI 在调用前不打开数据库）。
 func Restore(ctx context.Context, opts RestoreOptions) (*Report, error) {
 	if opts.Cfg == nil {
@@ -81,17 +90,15 @@ func Restore(ctx context.Context, opts RestoreOptions) (*Report, error) {
 		return nil, fmt.Errorf("打开备份包失败: %w", err)
 	}
 	defer cleanupReader()
+	if len(reader.File) > maxRestoreEntries {
+		return nil, fmt.Errorf("备份包条目数量 %d 超过安全上限 %d", len(reader.File), maxRestoreEntries)
+	}
 
 	manifestFile := findEntry(reader, "manifest.json")
 	if manifestFile == nil {
 		return nil, fmt.Errorf("备份包缺少 manifest.json")
 	}
-	rc, err := manifestFile.Open()
-	if err != nil {
-		return nil, err
-	}
-	manifestBytes, err := io.ReadAll(rc)
-	rc.Close()
+	manifestBytes, err := readZipEntryLimited(manifestFile, maxRestoreManifestBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -134,12 +141,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (*Report, error) {
 
 	// 3. 配置文件解析检查（只读比对，不覆盖当前配置）。
 	if configFile := findEntry(reader, "config/effective-config.yaml"); configFile != nil {
-		rc, err := configFile.Open()
-		if err != nil {
-			return nil, err
-		}
-		configBytes, err := io.ReadAll(rc)
-		rc.Close()
+		configBytes, err := readZipEntryLimited(configFile, maxRestoreManifestBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -164,13 +166,52 @@ func Restore(ctx context.Context, opts RestoreOptions) (*Report, error) {
 	}
 	defer os.RemoveAll(workDir)
 	stagingDB := filepath.Join(workDir, "omnistore.db")
-	if err := extractTo(reader, "database/omnistore.db", stagingDB); err != nil {
+	var totalExtracted int64
+	dbWritten, err := extractToLimited(reader, "database/omnistore.db", stagingDB, maxRestoreDatabaseBytes)
+	if err != nil {
 		return nil, err
+	}
+	totalExtracted += dbWritten
+	if totalExtracted > maxRestoreTotalBytes {
+		return nil, fmt.Errorf("备份包累计解压大小超过安全上限")
 	}
 	if err := validateSnapshotDB(ctx, stagingDB, backupManifest.DatabaseMaxMigration); err != nil {
 		return nil, err
 	}
 	report.MaxMigrationRestored = backupManifest.DatabaseMaxMigration
+
+	// 4.5 预校验所有 keys/ 条目（拒绝软链接、Zip Slip 与明显超限条目，确保换库前原子失败）。
+	keysDir := filepath.Join(opts.Cfg.Data.Dir, "keys")
+	type pendingKeyEntry struct {
+		entry  *zip.File
+		rel    string
+		target string
+	}
+	var keyEntries []pendingKeyEntry
+	for _, entry := range reader.File {
+		if !strings.HasPrefix(entry.Name, "keys/") || entry.Name == "keys/" {
+			continue
+		}
+		if entry.FileInfo().IsDir() || strings.HasSuffix(entry.Name, "/") {
+			continue
+		}
+		if entry.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("备份包包含非法软链接密钥条目 %s", entry.Name)
+		}
+		rel := strings.TrimPrefix(entry.Name, "keys/")
+		target, err := safeExtractTarget(keysDir, rel)
+		if err != nil {
+			return nil, fmt.Errorf("备份包密钥条目路径越界 %s: %w", entry.Name, err)
+		}
+		if entry.UncompressedSize64 > uint64(maxRestoreKeyFileBytes) {
+			return nil, fmt.Errorf("备份条目 %s 超过解压大小安全上限", entry.Name)
+		}
+		keyEntries = append(keyEntries, pendingKeyEntry{
+			entry:  entry,
+			rel:    rel,
+			target: target,
+		})
+	}
 
 	// 5. 预恢复备份当前数据库与密钥（可回退）。
 	preRestoreDir := filepath.Join(opts.Cfg.Data.Dir, "pre-restore-"+opts.Now.Format("20060102T150405Z"))
@@ -198,30 +239,25 @@ func Restore(ctx context.Context, opts RestoreOptions) (*Report, error) {
 	}
 	report.DatabaseRestored = true
 
-	// 7. 密钥：同名覆盖，不删除现有其他密钥。
-	keysDir := filepath.Join(opts.Cfg.Data.Dir, "keys")
-	for _, entry := range reader.File {
-		if !strings.HasPrefix(entry.Name, "keys/") || entry.Name == "keys/" {
-			continue
-		}
-		rel := strings.TrimPrefix(entry.Name, "keys/")
-		if strings.HasSuffix(rel, "/") || strings.Contains(rel, "..") {
-			continue
-		}
-		target := filepath.Join(keysDir, filepath.FromSlash(rel))
-		if !strings.HasPrefix(filepath.Clean(target), filepath.Clean(keysDir)) {
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+	// 7. 密钥：同名覆盖，不删除现有其他密钥。使用 filepath.Rel 严格限制解压目标在 keysDir 内。
+	for _, item := range keyEntries {
+		if err := os.MkdirAll(filepath.Dir(item.target), 0o700); err != nil {
 			return nil, err
 		}
-		if err := extractTo(reader, entry.Name, target); err != nil {
+		remaining := maxRestoreTotalBytes - totalExtracted
+		limit := maxRestoreKeyFileBytes
+		if remaining < limit {
+			limit = remaining
+		}
+		written, err := extractEntryLimited(item.entry, item.target, limit)
+		if err != nil {
 			return nil, err
 		}
-		if err := os.Chmod(target, 0o600); err != nil {
+		totalExtracted += written
+		if err := os.Chmod(item.target, 0o600); err != nil {
 			return nil, err
 		}
-		report.KeysRestored = append(report.KeysRestored, rel)
+		report.KeysRestored = append(report.KeysRestored, item.rel)
 	}
 
 	// 8. 恢复报告：存储源 rebind 核对（root 在本机是否存在）+ 警告。
@@ -283,28 +319,92 @@ func findEntry(reader *zip.Reader, name string) *zip.File {
 	return nil
 }
 
-// verifyChecksums 校验包内每个声明条目的 SHA-256。
+func entrySizeLimit(name string) int64 {
+	switch {
+	case name == "database/omnistore.db":
+		return maxRestoreDatabaseBytes
+	case strings.HasPrefix(name, "keys/"):
+		return maxRestoreKeyFileBytes
+	default:
+		return maxRestoreManifestBytes
+	}
+}
+
+func readZipEntryLimited(entry *zip.File, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("备份条目 %s 超过大小上限", entry.Name)
+	}
+	if entry.UncompressedSize64 > uint64(limit) {
+		return nil, fmt.Errorf("备份条目 %s 声明体积超过安全上限", entry.Name)
+	}
+	rc, err := entry.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("备份条目 %s 解压后超过安全上限", entry.Name)
+	}
+	return data, nil
+}
+
+// safeExtractTarget 校验归档相对路径并确保解压目标严格落在 baseDir 内部（防 Zip Slip）。
+func safeExtractTarget(baseDir, entryRel string) (string, error) {
+	if entryRel == "" || strings.HasPrefix(entryRel, "/") || strings.HasPrefix(entryRel, "\\") || strings.Contains(entryRel, "\\") {
+		return "", fmt.Errorf("非法相对路径")
+	}
+	for _, seg := range strings.Split(entryRel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("路径包含非法段")
+		}
+	}
+	cleanBase := filepath.Clean(baseDir)
+	target := filepath.Clean(filepath.Join(cleanBase, filepath.FromSlash(entryRel)))
+	rel, err := filepath.Rel(cleanBase, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("路径逃逸目标目录")
+	}
+	return target, nil
+}
+
+// verifyChecksums 校验包内每个声明条目的 SHA-256（同时受单文件与累计解压上限保护，防 Zip Bomb）。
 func verifyChecksums(reader *zip.Reader, checksums map[string]string) error {
 	if len(checksums) == 0 {
 		return nil
 	}
 	seen := map[string]bool{}
+	var totalRead int64
 	for _, entry := range reader.File {
 		digest, declared := checksums[entry.Name]
 		if !declared {
 			continue
 		}
 		seen[entry.Name] = true
+		limit := entrySizeLimit(entry.Name)
+		if entry.UncompressedSize64 > uint64(limit) {
+			return fmt.Errorf("条目 %s 声明体积超过安全上限", entry.Name)
+		}
 		rc, err := entry.Open()
 		if err != nil {
 			return err
 		}
 		hasher := sha256.New()
-		if _, err := io.Copy(hasher, rc); err != nil {
-			rc.Close()
+		n, err := io.Copy(hasher, io.LimitReader(rc, limit+1))
+		rc.Close()
+		if err != nil {
 			return err
 		}
-		rc.Close()
+		if n > limit {
+			return fmt.Errorf("条目 %s 解压后超过安全上限", entry.Name)
+		}
+		totalRead += n
+		if totalRead > maxRestoreTotalBytes {
+			return fmt.Errorf("备份包累计解压大小超过安全上限")
+		}
 		if hex.EncodeToString(hasher.Sum(nil)) != digest {
 			return fmt.Errorf("条目 %s 校验和不匹配", entry.Name)
 		}
@@ -317,26 +417,42 @@ func verifyChecksums(reader *zip.Reader, checksums map[string]string) error {
 	return nil
 }
 
-func extractTo(reader *zip.Reader, name, target string) error {
+func extractToLimited(reader *zip.Reader, name, target string, maxBytes int64) (int64, error) {
 	entry := findEntry(reader, name)
 	if entry == nil {
-		return fmt.Errorf("备份包缺少条目 %s", name)
+		return 0, fmt.Errorf("备份包缺少条目 %s", name)
+	}
+	return extractEntryLimited(entry, target, maxBytes)
+}
+
+func extractEntryLimited(entry *zip.File, target string, maxBytes int64) (int64, error) {
+	if maxBytes <= 0 || entry.UncompressedSize64 > uint64(maxBytes) {
+		return 0, fmt.Errorf("备份条目 %s 超过解压大小安全上限", entry.Name)
 	}
 	rc, err := entry.Open()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer rc.Close()
 	out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, copyErr := io.Copy(out, rc)
+	written, copyErr := io.Copy(out, io.LimitReader(rc, maxBytes+1))
 	closeErr := out.Close()
 	if copyErr != nil {
-		return copyErr
+		_ = os.Remove(target)
+		return 0, copyErr
 	}
-	return closeErr
+	if closeErr != nil {
+		_ = os.Remove(target)
+		return 0, closeErr
+	}
+	if written > maxBytes {
+		_ = os.Remove(target)
+		return 0, fmt.Errorf("备份条目 %s 解压后超过安全上限", entry.Name)
+	}
+	return written, nil
 }
 
 func copyFile(target, source string) error {

@@ -56,7 +56,7 @@ func (s *Service) Preflight(in PreflightInput) (*DirectoryPreview, error) {
 	if err != nil {
 		return nil, err
 	}
-	realPath, err := ValidateRootPath(in.RootPath, s.dataDir, existing)
+	realPath, err := ValidateRootPathWithAllowed(in.RootPath, s.dataDir, existing, s.allowedRoots)
 	if err != nil {
 		return nil, err
 	}

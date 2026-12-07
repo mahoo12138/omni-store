@@ -48,6 +48,8 @@ type SecurityConfig struct {
 	CookieSecure    bool                 `yaml:"cookie_secure"`
 	SessionTTLHours int                  `yaml:"session_ttl_hours"`
 	LoginRateLimit  LoginRateLimitConfig `yaml:"login_rate_limit"`
+	// AllowedSourceRoots 可选挂载根白名单目录（如 ["/mnt/sources"]）；非空时仅允许在这些目录下挂载存储源。
+	AllowedSourceRoots []string `yaml:"allowed_source_roots"`
 	// MasterKey 只允许从 OMNISTORE_MASTER_KEY 注入，不序列化到配置导出。
 	MasterKey string `yaml:"-"`
 	// BootstrapToken 只允许从环境变量注入；留空时首次启动会随机生成并写入日志。
@@ -229,6 +231,16 @@ func applyEnvOverrides(cfg *Config) {
 			}
 		}
 		cfg.Server.TrustedProxies = out
+	}
+	if v, ok := os.LookupEnv("OMNISTORE_ALLOWED_SOURCE_ROOTS"); ok {
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+		cfg.Security.AllowedSourceRoots = out
 	}
 }
 

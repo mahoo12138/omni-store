@@ -117,6 +117,7 @@ func New(cfg *config.Config, pool *db.Pool, logger *slog.Logger) (*App, error) {
 
 	srcSvc := sources.NewService(writeDB, cfg.Data.Dir)
 	srcSvc.SetReadDB(readDB)
+	srcSvc.SetAllowedRoots(cfg.Security.AllowedSourceRoots)
 
 	fileSvc := files.NewService(writeDB, srcSvc, locks.NewManager())
 	fileSvc.SetReadDB(readDB)

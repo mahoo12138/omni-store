@@ -303,7 +303,7 @@ func TestRestoreRejectsNewerMigrationThanBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	staging := filepath.Join(workDir, "snapshot.db")
-	if err := extractTo(reader, "database/omnistore.db", staging); err != nil {
+	if _, err := extractToLimited(reader, "database/omnistore.db", staging, maxRestoreDatabaseBytes); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := sql.Open("sqlite", "file:"+filepath.ToSlash(staging)+"?_pragma=foreign_keys(1)")
@@ -339,4 +339,191 @@ func TestRestoreRejectsNewerMigrationThanBinary(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "v99.99.99") {
 		t.Fatalf("future migration error=%v", err)
 	}
+}
+
+func appendZipEntry(t *testing.T, source string, header *zip.FileHeader, payload []byte, dropChecksums bool) string {
+	t.Helper()
+	raw := mustRead(t, source)
+	reader, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "augmented.zip")
+	handle, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := zip.NewWriter(handle)
+	for _, entry := range reader.File {
+		inner, err := entry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(inner)
+		inner.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dropChecksums && entry.Name == "manifest.json" {
+			var manifest map[string]any
+			if err := json.Unmarshal(data, &manifest); err != nil {
+				t.Fatal(err)
+			}
+			manifest["format_version"] = 2
+			delete(manifest, "checksums")
+			data, err = json.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		h := entry.FileHeader
+		w, err := writer.CreateHeader(&h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := writer.CreateHeader(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestSafeExtractTarget(t *testing.T) {
+	base := t.TempDir()
+	for _, bad := range []string{"", "../escape", "sub/../../escape", "/abs/path", `sub\..\escape`, "./dot", "a//b"} {
+		if _, err := safeExtractTarget(base, bad); err == nil {
+			t.Fatalf("expected %q to be rejected", bad)
+		}
+	}
+	got, err := safeExtractTarget(base, "s3-master.key")
+	if err != nil {
+		t.Fatalf("valid relative key failed: %v", err)
+	}
+	if got != filepath.Join(base, "s3-master.key") {
+		t.Fatalf("unexpected target: %s", got)
+	}
+}
+
+func TestRestoreRejectsZipBombLimits(t *testing.T) {
+	cfg, conn, _ := newRestoreEnv(t)
+	backupPath := exportForRestore(t, cfg, conn)
+	_ = conn.Close()
+
+	makeRestoreCfg := func(t *testing.T) *config.Config {
+		t.Helper()
+		base := t.TempDir()
+		rcfg := config.Default()
+		rcfg.Data.Dir = filepath.Join(base, "data")
+		rcfg.Database.Path = filepath.Join(rcfg.Data.Dir, "omnistore.db")
+		if err := os.MkdirAll(rcfg.Data.Dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return rcfg
+	}
+
+	t.Run("entries limit", func(t *testing.T) {
+		orig := maxRestoreEntries
+		maxRestoreEntries = 1
+		t.Cleanup(func() { maxRestoreEntries = orig })
+		_, err := Restore(context.Background(), RestoreOptions{BackupPath: backupPath, Cfg: makeRestoreCfg(t)})
+		if err == nil || !strings.Contains(err.Error(), "条目数量") {
+			t.Fatalf("expected entries limit error, got %v", err)
+		}
+	})
+
+	t.Run("manifest limit", func(t *testing.T) {
+		orig := maxRestoreManifestBytes
+		maxRestoreManifestBytes = 16
+		t.Cleanup(func() { maxRestoreManifestBytes = orig })
+		_, err := Restore(context.Background(), RestoreOptions{BackupPath: backupPath, Cfg: makeRestoreCfg(t)})
+		if err == nil || !strings.Contains(err.Error(), "安全上限") {
+			t.Fatalf("expected manifest size limit error, got %v", err)
+		}
+	})
+
+	t.Run("database limit", func(t *testing.T) {
+		orig := maxRestoreDatabaseBytes
+		maxRestoreDatabaseBytes = 128
+		t.Cleanup(func() { maxRestoreDatabaseBytes = orig })
+		_, err := Restore(context.Background(), RestoreOptions{BackupPath: backupPath, Cfg: makeRestoreCfg(t)})
+		if err == nil || !strings.Contains(err.Error(), "安全上限") {
+			t.Fatalf("expected database size limit error, got %v", err)
+		}
+	})
+
+	t.Run("key file limit", func(t *testing.T) {
+		withKey := appendZipEntry(t, backupPath, &zip.FileHeader{
+			Name:   "keys/s3-master.key",
+			Method: zip.Deflate,
+		}, bytes.Repeat([]byte("A"), 2048), true)
+		orig := maxRestoreKeyFileBytes
+		maxRestoreKeyFileBytes = 64
+		t.Cleanup(func() { maxRestoreKeyFileBytes = orig })
+		_, err := Restore(context.Background(), RestoreOptions{BackupPath: withKey, Cfg: makeRestoreCfg(t)})
+		if err == nil || !strings.Contains(err.Error(), "安全上限") {
+			t.Fatalf("expected key file size limit error, got %v", err)
+		}
+	})
+}
+
+func TestRestoreRejectsKeyZipSlipAndSymlink(t *testing.T) {
+	cfg, conn, _ := newRestoreEnv(t)
+	backupPath := exportForRestore(t, cfg, conn)
+	_ = conn.Close()
+
+	t.Run("zip slip rejected before db swap", func(t *testing.T) {
+		malicious := appendZipEntry(t, backupPath, &zip.FileHeader{
+			Name:   "keys/../escaped.key",
+			Method: zip.Deflate,
+		}, []byte("pwned"), true)
+		base := t.TempDir()
+		rcfg := config.Default()
+		rcfg.Data.Dir = filepath.Join(base, "data")
+		rcfg.Database.Path = filepath.Join(rcfg.Data.Dir, "omnistore.db")
+		if err := os.MkdirAll(rcfg.Data.Dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := Restore(context.Background(), RestoreOptions{BackupPath: malicious, Cfg: rcfg})
+		if err == nil || !strings.Contains(err.Error(), "路径越界") {
+			t.Fatalf("expected path traversal error, got %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(rcfg.Data.Dir, "escaped.key")); !os.IsNotExist(statErr) {
+			t.Fatalf("escaped file must not be written")
+		}
+		if _, statErr := os.Stat(rcfg.DatabasePath()); !os.IsNotExist(statErr) {
+			t.Fatalf("database must not be swapped when keys pre-validation fails")
+		}
+	})
+
+	t.Run("symlink key entry rejected", func(t *testing.T) {
+		h := &zip.FileHeader{Name: "keys/evil-link", Method: zip.Store}
+		h.SetMode(os.ModeSymlink | 0o777)
+		malicious := appendZipEntry(t, backupPath, h, []byte("/etc/passwd"), true)
+
+		base := t.TempDir()
+		rcfg := config.Default()
+		rcfg.Data.Dir = filepath.Join(base, "data")
+		rcfg.Database.Path = filepath.Join(rcfg.Data.Dir, "omnistore.db")
+		if err := os.MkdirAll(rcfg.Data.Dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Restore(context.Background(), RestoreOptions{BackupPath: malicious, Cfg: rcfg})
+		if err == nil || !strings.Contains(err.Error(), "软链接") {
+			t.Fatalf("expected symlink rejection error, got %v", err)
+		}
+	})
 }

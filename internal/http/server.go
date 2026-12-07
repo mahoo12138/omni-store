@@ -108,6 +108,7 @@ func (s *Server) lifecycleManager() *lifecycle.Manager {
 func New(cfg *config.Config, dbConn *sql.DB, logger *slog.Logger) (*http.Server, *Server) {
 	life := lifecycle.NewManager()
 	srcSvc := sources.NewService(dbConn, cfg.Data.Dir)
+	srcSvc.SetAllowedRoots(cfg.Security.AllowedSourceRoots)
 	fileSvc := files.NewService(dbConn, srcSvc, locks.NewManager())
 	fileSvc.SetLifecycle(life)
 	capSvc := capabilities.NewService(dbConn, srcSvc)

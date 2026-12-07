@@ -70,3 +70,33 @@ security:
 		t.Fatalf("environment did not override login rate limit: %+v", got)
 	}
 }
+
+func TestAllowedSourceRootsYAMLAndEnvOverride(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte(`
+data:
+  dir: ./test-data
+security:
+  allowed_source_roots:
+    - /mnt/yaml-a
+    - /mnt/yaml-b
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Security.AllowedSourceRoots) != 2 || cfg.Security.AllowedSourceRoots[0] != "/mnt/yaml-a" || cfg.Security.AllowedSourceRoots[1] != "/mnt/yaml-b" {
+		t.Fatalf("unexpected yaml allowed_source_roots: %+v", cfg.Security.AllowedSourceRoots)
+	}
+
+	t.Setenv("OMNISTORE_ALLOWED_SOURCE_ROOTS", " /srv/nas1 , /srv/nas2 , ")
+	cfg, err = Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Security.AllowedSourceRoots) != 2 || cfg.Security.AllowedSourceRoots[0] != "/srv/nas1" || cfg.Security.AllowedSourceRoots[1] != "/srv/nas2" {
+		t.Fatalf("unexpected env allowed_source_roots: %+v", cfg.Security.AllowedSourceRoots)
+	}
+}
