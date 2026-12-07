@@ -446,7 +446,9 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 	handler = WithRecover(logger, handler)
 	handler = WithAccessLog(logger, handler)
 	handler = WithRequestID(handler)
-	handler = WithSecurityHeaders(handler)
+	handler = WithSecurityHeadersWithOptions(SecurityHeadersOptions{
+		EnableHSTS: cfg.Security.CookieSecure,
+	}, handler)
 
 	return &http.Server{
 		Addr:              cfg.Server.HTTPAddr,
@@ -475,7 +477,11 @@ func (s *Server) ImageBed() *imagebed.Service {
 func (s *Server) S3Server() *http.Server {
 	var handler http.Handler = s.s3Handler
 	handler = WithRecover(s.logger, handler)
-	handler = WithSecurityHeaders(handler)
+	handler = WithSecurityHeadersWithOptions(SecurityHeadersOptions{
+		EnableHSTS: s.cfg != nil && s.cfg.Security.CookieSecure,
+		SPACSP:     apiDefaultCSP,
+		APICSP:     apiDefaultCSP,
+	}, handler)
 	return &http.Server{
 		Addr: s.cfg.Server.S3Addr, Handler: handler,
 		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,

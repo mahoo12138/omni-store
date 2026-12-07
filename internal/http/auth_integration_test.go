@@ -178,7 +178,15 @@ VALUES ('OSAKRECOVERY', X'01', X'02', ?, 'Recovery', CURRENT_TIMESTAMP)`, member
 		t.Fatalf("invalid session did not clear cookie: %+v", cookies)
 	}
 
-	logout := serveTestRequest(t, server.Handler, http.MethodPost, "/api/v1/auth/logout", "", adminCookie, "")
+	// 退出登录必须校验 CSRF Token，防止跨站强制登出。
+	logoutNoCSRF := serveTestRequest(t, server.Handler, http.MethodPost, "/api/v1/auth/logout", "", adminCookie, "")
+	assertErrorResponse(t, logoutNoCSRF, http.StatusForbidden, CodeForbidden)
+	stillAuth := serveTestRequest(t, server.Handler, http.MethodGet, "/api/v1/auth/status", "", adminCookie, "")
+	if stillAuth.Code != http.StatusOK || !strings.Contains(stillAuth.Body.String(), `"authenticated":true`) {
+		t.Fatalf("session was unexpectedly logged out without CSRF: %d %s", stillAuth.Code, stillAuth.Body.String())
+	}
+
+	logout := serveTestRequest(t, server.Handler, http.MethodPost, "/api/v1/auth/logout", "", adminCookie, adminCSRF)
 	if logout.Code != http.StatusOK {
 		t.Fatalf("logout status=%d body=%s", logout.Code, logout.Body.String())
 	}

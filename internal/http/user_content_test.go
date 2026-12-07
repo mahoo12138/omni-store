@@ -74,6 +74,26 @@ func TestWithSecurityHeadersAppliesToAllResponses(t *testing.T) {
 	if got := response.Header().Get("X-Frame-Options"); got != "DENY" {
 		t.Fatalf("X-Frame-Options=%q", got)
 	}
+	csp := response.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") || strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+		t.Fatalf("unexpected SPA CSP: %q", csp)
+	}
+	if got := response.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("HSTS should be omitted when EnableHSTS=false, got %q", got)
+	}
+
+	// API 响应与开启 HSTS 时应下发更严格 CSP 与 HSTS。
+	hstsHandler := WithSecurityHeadersWithOptions(SecurityHeadersOptions{EnableHSTS: true}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	apiRec := httptest.NewRecorder()
+	hstsHandler.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if got := apiRec.Header().Get("Content-Security-Policy"); got != apiDefaultCSP {
+		t.Fatalf("API CSP=%q want %q", got, apiDefaultCSP)
+	}
+	if got := apiRec.Header().Get("Strict-Transport-Security"); got != hstsHeaderVal {
+		t.Fatalf("HSTS=%q want %q", got, hstsHeaderVal)
+	}
 }
 
 func TestS3ServerWrapsSecurityHeadersAndRecover(t *testing.T) {

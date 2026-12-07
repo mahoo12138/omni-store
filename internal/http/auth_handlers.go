@@ -249,7 +249,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil {
-		_ = s.sessions.Delete(cookie.Value)
+		if _, sess, vErr := s.sessions.Validate(cookie.Value); vErr == nil {
+			if !s.sessions.VerifyCSRF(sess, r.Header.Get("X-CSRF-Token")) {
+				WriteError(w, r, CodeForbidden, "CSRF 校验失败", nil)
+				return
+			}
+			_ = s.sessions.Delete(cookie.Value)
+		}
 	}
 	s.clearSessionCookie(w)
 	WriteData(w, r, map[string]any{"ok": true})

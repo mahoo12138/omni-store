@@ -3,12 +3,20 @@ package httpserver
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"runtime/debug"
+	"strings"
+	"sync"
 	"time"
+
+	"github.com/omni-store/omnistore/web"
 )
 
 type ctxKey int
@@ -40,13 +48,87 @@ func WithRequestID(next http.Handler) http.Handler {
 	})
 }
 
+const (
+	apiDefaultCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+	hstsHeaderVal = "max-age=31536000; includeSubDomains"
+)
+
+var (
+	inlineScriptTagRE = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
+	spaCSPOnce        sync.Once
+	cachedSPACSP      string
+)
+
+// SecurityHeadersOptions 控制全局浏览器安全响应头（CSP / HSTS）。
+type SecurityHeadersOptions struct {
+	EnableHSTS bool
+	SPACSP     string
+	APICSP     string
+}
+
+func defaultSPACSP() string {
+	spaCSPOnce.Do(func() {
+		scriptSources := []string{"'self'"}
+		if raw, err := fs.ReadFile(web.DistFS, "dist/index.html"); err == nil {
+			for _, match := range inlineScriptTagRE.FindAllSubmatch(raw, -1) {
+				attrs := strings.ToLower(string(match[1]))
+				if strings.Contains(attrs, "src=") {
+					continue
+				}
+				body := match[2]
+				if len(body) == 0 {
+					continue
+				}
+				sum := sha256.Sum256(body)
+				scriptSources = append(scriptSources, "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'")
+			}
+		}
+		cachedSPACSP = strings.Join([]string{
+			"default-src 'self'",
+			"script-src " + strings.Join(scriptSources, " "),
+			"style-src 'self' 'unsafe-inline'",
+			"img-src 'self' data: blob: https: http:",
+			"media-src 'self' blob:",
+			"font-src 'self' data:",
+			"connect-src 'self'",
+			"frame-src 'self' blob:",
+			"object-src 'none'",
+			"base-uri 'self'",
+			"form-action 'self'",
+			"frame-ancestors 'none'",
+		}, "; ")
+	})
+	return cachedSPACSP
+}
+
 // WithSecurityHeaders adds browser hardening headers to every response. Raw
 // user content receives an additional restrictive CSP in its own handler.
 func WithSecurityHeaders(next http.Handler) http.Handler {
+	return WithSecurityHeadersWithOptions(SecurityHeadersOptions{}, next)
+}
+
+// WithSecurityHeadersWithOptions 附加全局安全响应头（含 SPA/API 区分 CSP 与 HTTPS 场景下的 HSTS）。
+func WithSecurityHeadersWithOptions(opts SecurityHeadersOptions, next http.Handler) http.Handler {
+	spaCSP := opts.SPACSP
+	if spaCSP == "" {
+		spaCSP = defaultSPACSP()
+	}
+	apiCSP := opts.APICSP
+	if apiCSP == "" {
+		apiCSP = apiDefaultCSP
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Content-Security-Policy", apiCSP)
+		} else {
+			w.Header().Set("Content-Security-Policy", spaCSP)
+		}
+		if opts.EnableHSTS {
+			w.Header().Set("Strict-Transport-Security", hstsHeaderVal)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
