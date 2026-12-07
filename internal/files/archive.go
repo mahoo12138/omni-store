@@ -31,14 +31,13 @@ func (s *Service) CreateArchive(src *models.StorageSource, relInputs []string) (
 
 	type archiveRoot struct {
 		rel string
-		abs string
 	}
 	roots := make([]archiveRoot, 0, len(relInputs))
 	seenPaths := make(map[string]struct{}, len(relInputs))
 	seenNames := make(map[string]struct{}, len(relInputs))
 	lockKeys := make([]string, 0, len(relInputs))
 	for _, input := range relInputs {
-		rel, abs, err := s.prepare(src, input)
+		rel, _, err := s.prepare(src, input)
 		if err != nil {
 			return nil, err
 		}
@@ -54,11 +53,16 @@ func (s *Service) CreateArchive(src *models.StorageSource, relInputs []string) (
 		}
 		seenPaths[rel] = struct{}{}
 		seenNames[name] = struct{}{}
-		roots = append(roots, archiveRoot{rel: rel, abs: abs})
+		roots = append(roots, archiveRoot{rel: rel})
 		lockKeys = append(lockKeys, locks.Key(src.Key, rel))
 	}
 	if len(roots) == 0 {
 		return nil, fmt.Errorf("%w: 未选择有效条目", ErrInvalid)
+	}
+
+	srcRoot, err := s.sources.OpenRoot(src)
+	if err != nil {
+		return nil, err
 	}
 
 	// 固定顺序既保证归档可预测，也避免多路径锁顺序随请求变化。
@@ -89,7 +93,7 @@ func (s *Service) CreateArchive(src *models.StorageSource, relInputs []string) (
 
 	zw := zip.NewWriter(output)
 	for _, root := range roots {
-		if err := addArchiveRoot(zw, root.abs, root.rel, path.Base(root.rel), matcher); err != nil {
+		if err := addArchiveRoot(zw, srcRoot, root.rel, path.Base(root.rel), matcher); err != nil {
 			_ = zw.Close()
 			return nil, err
 		}
@@ -110,80 +114,101 @@ func (s *Service) CreateArchive(src *models.StorageSource, relInputs []string) (
 	}, nil
 }
 
-func addArchiveRoot(zw *zip.Writer, absoluteRoot, relativeRoot, rootName string, matcher *security.ExcludeMatcher) error {
-	return filepath.WalkDir(absoluteRoot, func(absolutePath string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if os.IsNotExist(walkErr) {
-				return ErrNotFound
+// addArchiveRoot 严格在 *os.Root (security.SourceRoot) 内递归打包目录或普通文件，
+// 消除传统 filepath.WalkDir + os.Open 之间的软链接 TOCTOU 竞态。
+func addArchiveRoot(zw *zip.Writer, srcRoot *security.SourceRoot, relativeRoot, rootName string, matcher *security.ExcludeMatcher) error {
+	info, err := srcRoot.Lstat(relativeRoot)
+	if err != nil {
+		return mapRootFSError(err)
+	}
+	if info.IsDir() {
+		return walkArchiveDir(zw, srcRoot, relativeRoot, rootName, info, matcher)
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	return addArchiveFile(zw, srcRoot, relativeRoot, rootName)
+}
+
+func walkArchiveDir(zw *zip.Writer, srcRoot *security.SourceRoot, dirRel, archiveDir string, dirInfo os.FileInfo, matcher *security.ExcludeMatcher) error {
+	// 先通过 O_NOFOLLOW + *os.Root 读取目录项，确保目录在写出 ZIP 头前未被替换为软链接。
+	entries, err := srcRoot.ReadDir(dirRel)
+	if err != nil {
+		return mapRootFSError(err)
+	}
+	header, err := zip.FileInfoHeader(dirInfo)
+	if err != nil {
+		return err
+	}
+	header.Name = archiveDir + "/"
+	header.Method = zip.Store
+	if _, err := zw.CreateHeader(header); err != nil {
+		return err
+	}
+
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		name := entry.Name()
+		childRel := name
+		if dirRel != "" {
+			childRel = path.Join(dirRel, name)
+		}
+		// 打包是只读输出，托管命名空间、保留名称与排除路径整体跳过，不拒绝整个归档。
+		if matcher.Match(childRel) || security.IsManagedNamespaceName(name) || security.IsReservedName(name) {
+			continue
+		}
+		modeType := entry.Type()
+		if modeType&os.ModeSymlink != 0 {
+			continue
+		}
+		childArchive := path.Join(archiveDir, name)
+		if modeType.IsDir() {
+			childInfo, lerr := srcRoot.Lstat(childRel)
+			if lerr != nil {
+				return mapRootFSError(lerr)
 			}
-			return walkErr
-		}
-		relFromRoot, err := filepath.Rel(absoluteRoot, absolutePath)
-		if err != nil {
-			return err
-		}
-		sourceRel := relativeRoot
-		archiveName := rootName
-		if relFromRoot != "." {
-			cleanPart := filepath.ToSlash(relFromRoot)
-			sourceRel = path.Join(relativeRoot, cleanPart)
-			archiveName = path.Join(rootName, cleanPart)
-		}
-		// 打包是只读输出，托管命名空间和保留名称整体跳过，不拒绝整个归档。
-		if sourceRel != relativeRoot && (matcher.Match(sourceRel) ||
-			security.IsManagedNamespaceName(entry.Name()) || security.IsReservedName(entry.Name())) {
-			if entry.IsDir() {
-				return filepath.SkipDir
+			if err := walkArchiveDir(zw, srcRoot, childRel, childArchive, childInfo, matcher); err != nil {
+				return err
 			}
-			return nil
+			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			if entry.IsDir() {
-				return filepath.SkipDir
+		if modeType.IsRegular() {
+			if err := addArchiveFile(zw, srcRoot, childRel, childArchive); err != nil {
+				return err
 			}
-			return nil
 		}
-		header, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return err
-		}
-		header.Name = archiveName
-		if info.IsDir() {
-			header.Name += "/"
-			header.Method = zip.Store
-			_, err = zw.CreateHeader(header)
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		header.Method = zip.Deflate
-		writer, err := zw.CreateHeader(header)
-		if err != nil {
-			return err
-		}
-		file, err := os.Open(absolutePath)
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(writer, file)
-		closeErr := file.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		return closeErr
-	})
+	}
+	return nil
+}
+
+func addArchiveFile(zw *zip.Writer, srcRoot *security.SourceRoot, relPath, archiveName string) error {
+	file, info, err := srcRoot.OpenNoFollow(relPath)
+	if err != nil {
+		return mapRootFSError(err)
+	}
+	defer file.Close()
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	header, err := zip.FileInfoHeader(info)
+	if err != nil {
+		return err
+	}
+	header.Name = archiveName
+	header.Method = zip.Deflate
+	writer, err := zw.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(writer, file)
+	return err
 }
 
 // StreamArchivePlan 是一次流式目录打包的准备结果：目标已校验、排除规则已加载、
 // 子树读锁已持有。Write 直接把 ZIP 写入目标 Writer，不在磁盘生成中间文件。
 type StreamArchivePlan struct {
 	unlock       func()
-	absoluteRoot string
+	srcRoot      *security.SourceRoot
 	relativeRoot string
 	rootName     string
 	matcher      *security.ExcludeMatcher
@@ -192,7 +217,7 @@ type StreamArchivePlan struct {
 // PrepareStreamArchive 校验打包目标为目录并锁定该子树。
 // relRoot 为空表示打包整个存储源；调用方在放弃计划时应调用 Release。
 func (s *Service) PrepareStreamArchive(src *models.StorageSource, relRoot string) (*StreamArchivePlan, error) {
-	rel, abs, err := s.prepare(src, relRoot)
+	rel, _, err := s.prepare(src, relRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -202,6 +227,10 @@ func (s *Service) PrepareStreamArchive(src *models.StorageSource, relRoot string
 	}
 	if entry.Type != TypeDir {
 		return nil, fmt.Errorf("%w: 打包目标必须是目录", ErrInvalid)
+	}
+	srcRoot, err := s.sources.OpenRoot(src)
+	if err != nil {
+		return nil, err
 	}
 	matcher, err := s.sources.Matcher(src.ID)
 	if err != nil {
@@ -213,7 +242,7 @@ func (s *Service) PrepareStreamArchive(src *models.StorageSource, relRoot string
 	}
 	return &StreamArchivePlan{
 		unlock:       s.locks.RLock(locks.Key(src.Key, rel)),
-		absoluteRoot: abs,
+		srcRoot:      srcRoot,
 		relativeRoot: rel,
 		rootName:     rootName,
 		matcher:      matcher,
@@ -231,7 +260,7 @@ func (p *StreamArchivePlan) Filename() string { return p.rootName + ".zip" }
 func (p *StreamArchivePlan) Write(w io.Writer) error {
 	defer p.unlock()
 	zw := zip.NewWriter(w)
-	if err := addArchiveRoot(zw, p.absoluteRoot, p.relativeRoot, p.rootName, p.matcher); err != nil {
+	if err := addArchiveRoot(zw, p.srcRoot, p.relativeRoot, p.rootName, p.matcher); err != nil {
 		_ = zw.Close()
 		return err
 	}

@@ -32,6 +32,13 @@ func TestCreateArchivePreservesTreesAndFiltersHiddenContent(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "folder", "actually-empty"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	outside := filepath.Join(t.TempDir(), "escape.txt")
+	if err := os.WriteFile(outside, []byte("secret-outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "folder", "escape-link.txt")); err != nil {
+		t.Fatal(err)
+	}
 
 	pkg, err := service.CreateArchive(source, []string{"folder", "note.txt"})
 	if err != nil {
@@ -52,7 +59,7 @@ func TestCreateArchivePreservesTreesAndFiltersHiddenContent(t *testing.T) {
 			t.Errorf("missing archive entry %q; got %v", expected, entries)
 		}
 	}
-	for _, hidden := range []string{"folder/private/", "folder/private/x.txt", "folder/.omnistore-copy-x"} {
+	for _, hidden := range []string{"folder/private/", "folder/private/x.txt", "folder/.omnistore-copy-x", "folder/escape-link.txt"} {
 		if entries[hidden] {
 			t.Errorf("hidden entry leaked into archive: %q", hidden)
 		}

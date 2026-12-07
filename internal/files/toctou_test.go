@@ -1,6 +1,7 @@
 package files
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -100,6 +101,63 @@ func TestFilesServiceBlocksSymlinkTOCTOURace(t *testing.T) {
 		content, err := os.ReadFile(outsideFile)
 		if err != nil || string(content) != "outside-secret" {
 			t.Fatalf("outside secret was touched by Delete TOCTOU: content=%q err=%v", content, err)
+		}
+	})
+
+	t.Run("CreateArchive blocks TOCTOU file symlink swap", func(t *testing.T) {
+		sub := filepath.Join(root, "swap-archive")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(sub, "secret.txt")
+		if err := os.WriteFile(target, []byte("inside"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srcRoot.SetBeforeUseHook(func(rel string) {
+			if rel == "swap-archive/secret.txt" {
+				_ = os.Remove(target)
+				_ = os.Symlink(outsideFile, target)
+			}
+		})
+		defer srcRoot.SetBeforeUseHook(nil)
+
+		pkg, err := service.CreateArchive(source, []string{"swap-archive"})
+		if err == nil {
+			_ = os.Remove(pkg.Path)
+			t.Fatal("CreateArchive unexpectedly bypassed symlink TOCTOU")
+		}
+		if !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("expected ErrUnsupported on CreateArchive TOCTOU, got %v", err)
+		}
+	})
+
+	t.Run("PrepareStreamArchive blocks TOCTOU parent symlink swap", func(t *testing.T) {
+		sub := filepath.Join(root, "swap-stream", "nested")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "secret.txt"), []byte("inside"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := service.PrepareStreamArchive(source, "swap-stream")
+		if err != nil {
+			t.Fatalf("prepare stream archive: %v", err)
+		}
+		srcRoot.SetBeforeUseHook(func(rel string) {
+			if rel == "swap-stream/nested" {
+				_ = os.RemoveAll(sub)
+				_ = os.Symlink(outside, sub)
+			}
+		})
+		defer srcRoot.SetBeforeUseHook(nil)
+
+		var buf bytes.Buffer
+		err = plan.Write(&buf)
+		if !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("expected ErrUnsupported on StreamArchive TOCTOU, got %v", err)
+		}
+		if bytes.Contains(buf.Bytes(), []byte("outside-secret")) {
+			t.Fatal("outside secret leaked into stream archive")
 		}
 	})
 }
