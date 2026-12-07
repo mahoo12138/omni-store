@@ -24,6 +24,7 @@ const (
 	defaultLockTimeout = time.Hour
 	maxLockTimeout     = 7 * 24 * time.Hour
 	maxLockBodyBytes   = 64 * 1024
+	maxLockOwnerRunes  = 512
 )
 
 type lockInfoRequest struct {
@@ -35,11 +36,19 @@ type lockInfoRequest struct {
 	Type struct {
 		Write *struct{} `xml:"write"`
 	} `xml:"locktype"`
-	Owner *davOwner `xml:"owner"`
+	Owner *lockOwnerRequest `xml:"owner"`
 }
 
+// lockOwnerRequest 仅接受纯文本或受限的 <href> 值，拒绝任意原始 XML 透传。
+type lockOwnerRequest struct {
+	Href string `xml:"href"`
+	Text string `xml:",chardata"`
+}
+
+// davOwner 在序列化时完全交由 encoding/xml 执行标准字符转义，杜绝 XML 注入。
 type davOwner struct {
-	InnerXML string `xml:",innerxml"`
+	Href string `xml:"D:href,omitempty"`
+	Text string `xml:",chardata"`
 }
 
 type davLockType struct {
@@ -137,11 +146,8 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request, user *model
 			return
 		}
 	}
-	ownerXML := ""
-	if request.Owner != nil {
-		ownerXML = request.Owner.InnerXML
-	}
-	lock, err := h.persistent.Create(r.Context(), src.ID, relPath, depth, ownerXML, user.ID, timeout)
+	ownerValue := encodeLockOwner(request.Owner)
+	lock, err := h.persistent.Create(r.Context(), src.ID, relPath, depth, ownerValue, user.ID, timeout)
 	if err != nil {
 		h.logAudit(r, user, "lock", sourceKey, relPath, "", err)
 		if errors.Is(err, locks.ErrPersistentLocked) {
@@ -253,10 +259,7 @@ func activeLockXML(lock locks.PersistentLock, sourceKey string) davActiveLock {
 	if remaining < 0 {
 		remaining = 0
 	}
-	var owner *davOwner
-	if lock.OwnerXML != "" {
-		owner = &davOwner{InnerXML: lock.OwnerXML}
-	}
+	owner := decodeLockOwner(lock.OwnerXML)
 	return davActiveLock{
 		LockType:  davLockType{Write: &struct{}{}},
 		LockScope: davLockScope{Exclusive: &struct{}{}},
@@ -266,6 +269,62 @@ func activeLockXML(lock locks.PersistentLock, sourceKey string) davActiveLock {
 		LockToken: davHrefValue{Href: lock.Token},
 		LockRoot:  davHrefValue{Href: davHref(sourceKey, lock.RelativePath)},
 	}
+}
+
+func sanitizeXMLText(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range raw {
+		if count >= maxLockOwnerRunes {
+			break
+		}
+		// 仅保留合法 XML 1.0 字符，过滤控制字符。
+		if r == 0x09 || r == 0x0A || r == 0x0D || (r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF) {
+			b.WriteRune(r)
+			count++
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func encodeLockOwner(req *lockOwnerRequest) string {
+	if req == nil {
+		return ""
+	}
+	if href := sanitizeXMLText(req.Href); href != "" {
+		return "href:" + href
+	}
+	if text := sanitizeXMLText(req.Text); text != "" {
+		return "text:" + text
+	}
+	return ""
+}
+
+func decodeLockOwner(stored string) *davOwner {
+	if stored == "" {
+		return nil
+	}
+	if strings.HasPrefix(stored, "href:") {
+		if v := sanitizeXMLText(strings.TrimPrefix(stored, "href:")); v != "" {
+			return &davOwner{Href: v}
+		}
+		return nil
+	}
+	if strings.HasPrefix(stored, "text:") {
+		if v := sanitizeXMLText(strings.TrimPrefix(stored, "text:")); v != "" {
+			return &davOwner{Text: v}
+		}
+		return nil
+	}
+	// 兼容升级前已存在的历史记录：一律按纯文本转义输出，绝不透传原始 XML。
+	if v := sanitizeXMLText(stored); v != "" {
+		return &davOwner{Text: v}
+	}
+	return nil
 }
 
 func (h *Handler) addLockProperties(r *http.Request, response *propfindResponse, sourceKey, relPath string) error {

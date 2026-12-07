@@ -2,6 +2,7 @@ package webdav
 
 import (
 	"database/sql"
+	"encoding/xml"
 	"errors"
 	"io"
 	"log/slog"
@@ -312,5 +313,75 @@ func TestExtractLockTokensRejectsNegatedConditions(t *testing.T) {
 	got := extractLockTokens("</dav/team-files/file> (<" + token + ">)")
 	if len(got) != 1 || got[0] != token {
 		t.Fatalf("valid token not extracted: %v", got)
+	}
+}
+
+func TestWebDAVLockOwnerPreventsXMLInjection(t *testing.T) {
+	cases := []struct {
+		name     string
+		file     string
+		ownerXML string
+	}{
+		{
+			name:     "arbitrary child element dropped",
+			file:     "inject1.txt",
+			ownerXML: `<D:owner><D:href>urn:test:alice</D:href><D:injected>evil</D:injected></D:owner>`,
+		},
+		{
+			name:     "cdata closing tag escaped in text owner",
+			file:     "inject2.txt",
+			ownerXML: `<D:owner><![CDATA[</D:owner><D:injected>evil</D:injected><D:owner>]]></D:owner>`,
+		},
+		{
+			name:     "cdata closing tag escaped in href owner",
+			file:     "inject3.txt",
+			ownerXML: `<D:owner><D:href><![CDATA[</D:href></D:owner><D:injected/>]]></D:href></D:owner>`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newWebDAVTestEnv(t)
+			if err := os.WriteFile(filepath.Join(env.root, tc.file), []byte("data"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			body := `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  ` + tc.ownerXML + `
+</D:lockinfo>`
+			locked := env.request(t, "LOCK", env.path("/"+tc.file), body, map[string]string{"Depth": "0"})
+			if locked.Code != http.StatusOK {
+				t.Fatalf("LOCK status=%d body=%s", locked.Code, locked.Body.String())
+			}
+			assertNoInjectedXMLElement(t, locked.Body.String(), "injected")
+
+			propfind := env.request(t, "PROPFIND", env.path("/"+tc.file), "", map[string]string{"Depth": "0"})
+			if propfind.Code != http.StatusMultiStatus {
+				t.Fatalf("PROPFIND status=%d body=%s", propfind.Code, propfind.Body.String())
+			}
+			assertNoInjectedXMLElement(t, propfind.Body.String(), "injected")
+		})
+	}
+}
+
+func assertNoInjectedXMLElement(t *testing.T, payload, forbiddenLocal string) {
+	t.Helper()
+	if strings.Contains(payload, "<D:"+forbiddenLocal) || strings.Contains(payload, "<"+forbiddenLocal) {
+		t.Fatalf("raw injected XML tag appeared in output: %s", payload)
+	}
+	dec := xml.NewDecoder(strings.NewReader(payload))
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("malformed XML output (%v): %s", err, payload)
+		}
+		if start, ok := tok.(xml.StartElement); ok && strings.EqualFold(start.Name.Local, forbiddenLocal) {
+			t.Fatalf("injected XML element <%s> parsed in output: %s", start.Name.Local, payload)
+		}
 	}
 }
