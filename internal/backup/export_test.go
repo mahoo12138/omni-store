@@ -2,17 +2,21 @@ package backup
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/omni-store/omnistore/internal/config"
 	"github.com/omni-store/omnistore/internal/db"
+	"github.com/omni-store/omnistore/internal/security"
 	_ "modernc.org/sqlite"
 )
 
@@ -257,5 +261,76 @@ func TestCreatePackageSkipsSymlinkedKeys(t *testing.T) {
 		if file.Name == "keys/linked.key" {
 			t.Fatal("symlinked key was exported")
 		}
+	}
+}
+
+func TestCreatePackageEncryptsSSOSecretsInSnapshot(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	conn, err := db.Open(filepath.Join(dataDir, "omnistore.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.Exec(`INSERT INTO sso_providers
+	  (id, name, type, template, enabled, issuer, client_id, client_secret, created_at, updated_at)
+	  VALUES ('casdoor', 'Casdoor', 'oidc', 'casdoor', 1, 'https://idp.example.com', 'cid', 'plaintext-sso-secret-999', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Data.Dir = dataDir
+	cfg.Database.Path = filepath.Join(dataDir, "omnistore.db")
+	cfg.Security.MasterKey = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x77}, 32))
+
+	pkg, err := CreatePackage(context.Background(), cfg, conn, "test", time.Now())
+	if err != nil {
+		t.Fatalf("create package: %v", err)
+	}
+	t.Cleanup(pkg.Cleanup)
+
+	zr, err := zip.OpenReader(pkg.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+
+	var dbBytes []byte
+	for _, f := range zr.File {
+		if f.Name == "database/omnistore.db" {
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dbBytes, _ = io.ReadAll(rc)
+			_ = rc.Close()
+		}
+	}
+	if len(dbBytes) == 0 {
+		t.Fatal("missing database/omnistore.db in backup")
+	}
+	if bytes.Contains(dbBytes, []byte("plaintext-sso-secret-999")) {
+		t.Fatal("backup database snapshot leaked plaintext SSO client_secret")
+	}
+
+	snapshotPath := filepath.Join(t.TempDir(), "snapshot.db")
+	if err := os.WriteFile(snapshotPath, dbBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapDB, err := sql.Open("sqlite", snapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapDB.Close()
+	var stored string
+	if err := snapDB.QueryRow(`SELECT client_secret FROM sso_providers WHERE id = 'casdoor'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if !security.IsEncryptedSecret(stored) || strings.Contains(stored, "plaintext-sso-secret-999") {
+		t.Fatalf("expected encrypted secret in snapshot, got %q", stored)
+	}
+	box := security.NewSecretBox(dataDir, cfg.Security.MasterKey)
+	plain, wasPlain, err := box.DecryptString("casdoor", stored)
+	if err != nil || wasPlain || plain != "plaintext-sso-secret-999" {
+		t.Fatalf("decrypt snapshot secret failed: plain=%q wasPlain=%v err=%v", plain, wasPlain, err)
 	}
 }

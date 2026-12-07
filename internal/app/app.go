@@ -146,13 +146,14 @@ func New(cfg *config.Config, pool *db.Pool, logger *slog.Logger) (*App, error) {
 	anonLimiter := imagebed.NewRateLimiter(cfg.ImageBed.AnonymousRateLimit.PerIPPerHour)
 	opsSvc := operations.NewService(writeDB, cfg.DatabasePath(), cfg.Data.Dir, buildinfo.Version,
 		srcSvc, fileSvc, ibSvc, sessSvc, httpserver.MultipartCleanupAdapter(s3MP))
-	ssoStore := sso.NewStore(writeDB)
+	secretBox := security.NewSecretBox(cfg.Data.Dir, cfg.Security.MasterKey)
+	ssoStore := sso.NewStoreWithSecretBox(writeDB, secretBox)
 	ssoStore.SetReadDB(readDB)
 	if err := ssoStore.MigrateLegacyIfNeeded(); err != nil {
 		_ = srcSvc.Close()
 		return nil, fmt.Errorf("迁移历史 SSO 配置失败: %w", err)
 	}
-	oidcSettings := oidc.NewSettings(writeDB)
+	oidcSettings := oidc.NewSettingsWithStore(writeDB, ssoStore)
 
 	httpSrv, server := httpserver.NewWithDeps(httpserver.Deps{
 		Config:       cfg,

@@ -130,6 +130,8 @@ func New(cfg *config.Config, dbConn *sql.DB, logger *slog.Logger) (*http.Server,
 		loginLimit.MaxFailuresPerIP = 0
 		loginLimit.MaxFailuresPerUsername = 0
 	}
+	secretBox := security.NewSecretBox(cfg.Data.Dir, cfg.Security.MasterKey)
+	ssoStore := sso.NewStoreWithSecretBox(dbConn, secretBox)
 	return NewWithDeps(Deps{
 		Config:       cfg,
 		DB:           dbConn,
@@ -149,8 +151,8 @@ func New(cfg *config.Config, dbConn *sql.DB, logger *slog.Logger) (*http.Server,
 		Operations:   opsSvc,
 		Audit:        audit.New(dbConn, cfg.Audit.Enabled, cfg.Audit.MaxEntries, logger),
 		Proxy:        security.NewProxyResolver(cfg.Server.TrustedProxies),
-		OIDCSettings: oidc.NewSettings(dbConn),
-		SSOStore:     sso.NewStore(dbConn),
+		OIDCSettings: oidc.NewSettingsWithStore(dbConn, ssoStore),
+		SSOStore:     ssoStore,
 		S3Keys:       s3Keys,
 		S3Multipart:  s3MP,
 		Lifecycle:    life,
@@ -168,9 +170,16 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 	if bootstrapToken == "" {
 		bootstrapToken = auth.NewRandomToken("setup-", 24)
 	}
+	secretBox := security.NewSecretBox(cfg.Data.Dir, cfg.Security.MasterKey)
 	ssoStore := deps.SSOStore
 	if ssoStore == nil && deps.DB != nil {
-		ssoStore = sso.NewStore(deps.DB)
+		ssoStore = sso.NewStoreWithSecretBox(deps.DB, secretBox)
+	} else if ssoStore != nil && !ssoStore.HasSecretBox() {
+		ssoStore.SetSecretBox(secretBox)
+	}
+	oidcSettings := deps.OIDCSettings
+	if oidcSettings == nil && deps.DB != nil {
+		oidcSettings = oidc.NewSettingsWithStore(deps.DB, ssoStore)
 	}
 	if ssoStore != nil {
 		if err := ssoStore.MigrateLegacyIfNeeded(); err != nil && logger != nil {
@@ -196,7 +205,7 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 		operations:     deps.Operations,
 		audit:          deps.Audit,
 		proxy:          deps.Proxy,
-		oidcSettings:   deps.OIDCSettings,
+		oidcSettings:   oidcSettings,
 		ssoStore:       ssoStore,
 		ssoClients:     make(map[string]cachedSSOClient),
 		s3Keys:         deps.S3Keys,

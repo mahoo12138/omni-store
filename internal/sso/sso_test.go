@@ -1,15 +1,19 @@
 package sso
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/omni-store/omnistore/internal/db"
+	"github.com/omni-store/omnistore/internal/security"
 )
 
 func openTestStore(t *testing.T) (*Store, string) {
@@ -271,5 +275,68 @@ func TestStoreCRUDAndLegacyMigration(t *testing.T) {
 	}
 	if _, err := store.Get(LegacyDefaultProviderID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted legacy provider resurrected: err=%v", err)
+	}
+}
+
+func TestStoreEncryptsClientSecretAtRestAndMigratesLegacyPlaintext(t *testing.T) {
+	store, _ := openTestStore(t)
+	masterKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, 32))
+	store.SetSecretBox(security.NewSecretBox(t.TempDir(), masterKey))
+
+	created, err := store.Create(&Provider{
+		ID:              "github",
+		Name:            "GitHub",
+		Type:            TypeOAuth2,
+		Template:        "github",
+		Enabled:         true,
+		ClientID:        "gh-cid",
+		ClientSecret:    "gh-super-secret",
+		AuthURL:         "https://github.com/login/oauth/authorize",
+		TokenURL:        "https://github.com/login/oauth/access_token",
+		UserInfoURL:     "https://api.github.com/user",
+		IdentifierField: "login",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if created.ClientSecret != "gh-super-secret" {
+		t.Fatalf("decrypted secret=%q want gh-super-secret", created.ClientSecret)
+	}
+
+	var rawStored string
+	if err := store.db.QueryRow(`SELECT client_secret FROM sso_providers WHERE id = 'github'`).Scan(&rawStored); err != nil {
+		t.Fatal(err)
+	}
+	if !security.IsEncryptedSecret(rawStored) || strings.Contains(rawStored, "gh-super-secret") {
+		t.Fatalf("expected encrypted secret in SQLite, got %q", rawStored)
+	}
+
+	// 写入一条历史明文记录并触发 MigrateLegacyIfNeeded，验证自动加密升级。
+	if _, err := store.db.Exec(`INSERT INTO sso_providers
+	  (id, name, type, template, enabled, issuer, client_id, client_secret, created_at, updated_at)
+	  VALUES ('legacy-row', 'Legacy', 'oidc', 'custom', 1, 'https://idp.example.com', 'cid', 'legacy-plain-secret', datetime('now'), datetime('now'))`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateLegacyIfNeeded(); err != nil {
+		t.Fatalf("MigrateLegacyIfNeeded: %v", err)
+	}
+	var upgraded string
+	if err := store.db.QueryRow(`SELECT client_secret FROM sso_providers WHERE id = 'legacy-row'`).Scan(&upgraded); err != nil {
+		t.Fatal(err)
+	}
+	if !security.IsEncryptedSecret(upgraded) || strings.Contains(upgraded, "legacy-plain-secret") {
+		t.Fatalf("expected legacy plaintext secret to be encrypted, got %q", upgraded)
+	}
+	gotLegacy, err := store.Get("legacy-row")
+	if err != nil || gotLegacy.ClientSecret != "legacy-plain-secret" {
+		t.Fatalf("Get upgraded legacy=%+v err=%v", gotLegacy, err)
+	}
+
+	// AAD 绑定：把 github 的密文复制到另一个 provider_id 行上必须无法解密。
+	if _, err := store.db.Exec(`UPDATE sso_providers SET client_secret = ? WHERE id = 'legacy-row'`, rawStored); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get("legacy-row"); err == nil {
+		t.Fatal("expected AAD mismatch when ciphertext moved across provider_id")
 	}
 }

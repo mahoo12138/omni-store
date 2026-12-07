@@ -137,7 +137,7 @@ func configureOIDC(t *testing.T, s *Server, mutate func(*oidc.Config)) {
 	if mutate != nil {
 		mutate(cfg)
 	}
-	if err := oidc.NewSettings(s.db).Save(cfg); err != nil {
+	if err := s.oidcSettings.Save(cfg); err != nil {
 		t.Fatal(err)
 	}
 	s.invalidateOIDCClient()

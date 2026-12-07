@@ -1,16 +1,9 @@
 package s3api
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
 	"database/sql"
-	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +11,7 @@ import (
 	"github.com/omni-store/omnistore/internal/auth"
 	"github.com/omni-store/omnistore/internal/db"
 	"github.com/omni-store/omnistore/internal/models"
+	"github.com/omni-store/omnistore/internal/security"
 )
 
 const MaxCredentialsPerUser = 10
@@ -44,8 +38,7 @@ const credentialTouchThrottle = time.Minute
 type Credentials struct {
 	db          *sql.DB
 	rdb         *sql.DB
-	dataDir     string
-	configured  string
+	box         *security.SecretBox
 	touchMu     sync.Mutex
 	lastTouched map[string]time.Time
 }
@@ -53,8 +46,7 @@ type Credentials struct {
 func NewCredentials(db *sql.DB, dataDir, configuredMasterKey string) *Credentials {
 	return &Credentials{
 		db:          db,
-		dataDir:     dataDir,
-		configured:  strings.TrimSpace(configuredMasterKey),
+		box:         security.NewSecretBox(dataDir, configuredMasterKey),
 		lastTouched: make(map[string]time.Time),
 	}
 }
@@ -89,8 +81,7 @@ func (c *Credentials) Create(userID int64, name string) (*Credential, string, er
 	if err != nil {
 		return nil, "", err
 	}
-	key, err := c.masterKey()
-	if err != nil {
+	if _, err := c.masterKey(); err != nil {
 		return nil, "", err
 	}
 	tx, err := c.db.Begin()
@@ -109,7 +100,7 @@ func (c *Credentials) Create(userID int64, name string) (*Credential, string, er
 	for range 5 {
 		accessKeyID := "OSAK" + strings.ToUpper(auth.NewRandomToken("", 12))
 		secret := auth.NewRandomToken("", 30)
-		ciphertext, nonce, err := encryptSecret(key, accessKeyID, secret)
+		ciphertext, nonce, err := c.box.EncryptRaw(accessKeyID, secret)
 		if err != nil {
 			return nil, "", err
 		}
@@ -197,11 +188,7 @@ func (c *Credentials) Resolve(accessKeyID string) (*models.User, string, error) 
 	if user.IsDisabled || credentialDisabled {
 		return nil, "", ErrCredentialDisabled
 	}
-	key, err := c.masterKey()
-	if err != nil {
-		return nil, "", err
-	}
-	secret, err := decryptSecret(key, accessKeyID, ciphertext, nonce)
+	secret, err := c.box.DecryptRaw(accessKeyID, ciphertext, nonce)
 	if err != nil {
 		return nil, "", fmt.Errorf("解密 S3 Secret 失败（请检查 master key 或恢复密钥备份）: %w", err)
 	}
@@ -226,95 +213,6 @@ func (c *Credentials) Touch(accessKeyID string) {
 	_, _ = c.db.Exec(`UPDATE s3_credentials SET last_used_at = ? WHERE access_key_id = ?`, now, accessKeyID)
 }
 
-func encryptSecret(key []byte, accessKeyID, secret string) ([]byte, []byte, error) {
-	gcm, err := newGCM(key)
-	if err != nil {
-		return nil, nil, err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, nil, err
-	}
-	return gcm.Seal(nil, nonce, []byte(secret), []byte(accessKeyID)), nonce, nil
-}
-
-func decryptSecret(key []byte, accessKeyID string, ciphertext, nonce []byte) (string, error) {
-	gcm, err := newGCM(key)
-	if err != nil {
-		return "", err
-	}
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, []byte(accessKeyID))
-	if err != nil {
-		return "", err
-	}
-	return string(plaintext), nil
-}
-
-func newGCM(key []byte) (cipher.AEAD, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
-}
-
 func (c *Credentials) masterKey() ([]byte, error) {
-	if c.configured != "" {
-		return decodeMasterKey(c.configured)
-	}
-	keyDir := filepath.Join(c.dataDir, "keys")
-	if err := os.MkdirAll(keyDir, 0o700); err != nil {
-		return nil, fmt.Errorf("创建密钥目录失败: %w", err)
-	}
-	keyPath := filepath.Join(keyDir, "s3-master.key")
-	if data, err := os.ReadFile(keyPath); err == nil {
-		if err := os.Chmod(keyPath, 0o600); err != nil {
-			return nil, fmt.Errorf("收紧 S3 master key 权限失败: %w", err)
-		}
-		return decodeMasterKey(strings.TrimSpace(string(data)))
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("读取 S3 master key 失败: %w", err)
-	}
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return nil, err
-	}
-	encoded := base64.StdEncoding.EncodeToString(key) + "\n"
-	f, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		data, readErr := os.ReadFile(keyPath)
-		if readErr != nil {
-			return nil, readErr
-		}
-		return decodeMasterKey(strings.TrimSpace(string(data)))
-	}
-	if err != nil {
-		return nil, fmt.Errorf("创建 S3 master key 失败: %w", err)
-	}
-	if _, err := f.WriteString(encoded); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
-	return key, nil
-}
-
-func decodeMasterKey(value string) ([]byte, error) {
-	decoders := []func(string) ([]byte, error){
-		base64.StdEncoding.DecodeString,
-		base64.RawStdEncoding.DecodeString,
-		base64.RawURLEncoding.DecodeString,
-		hex.DecodeString,
-	}
-	for _, decode := range decoders {
-		if key, err := decode(value); err == nil && len(key) == 32 {
-			return key, nil
-		}
-	}
-	if len(value) == 32 {
-		return []byte(value), nil
-	}
-	return nil, fmt.Errorf("OMNISTORE_MASTER_KEY 必须解码为 32 字节（建议使用 base64）")
+	return c.box.MasterKey()
 }

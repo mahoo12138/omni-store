@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/omni-store/omnistore/internal/config"
+	"github.com/omni-store/omnistore/internal/security"
 	"gopkg.in/yaml.v3"
 	_ "modernc.org/sqlite"
 )
@@ -69,7 +70,7 @@ func CreatePackage(ctx context.Context, cfg *config.Config, db *sql.DB, appVersi
 	defer os.RemoveAll(workDir)
 
 	dbSnapshot := filepath.Join(workDir, "omnistore.db")
-	if err := snapshotDatabase(ctx, db, dbSnapshot); err != nil {
+	if err := snapshotDatabase(ctx, cfg, db, dbSnapshot); err != nil {
 		return nil, err
 	}
 
@@ -186,19 +187,19 @@ func CreatePackage(ctx context.Context, cfg *config.Config, db *sql.DB, appVersi
 	}, nil
 }
 
-func snapshotDatabase(ctx context.Context, db *sql.DB, target string) error {
+func snapshotDatabase(ctx context.Context, cfg *config.Config, db *sql.DB, target string) error {
 	// SQLite VACUUM INTO produces a transactionally consistent standalone copy.
 	quoted := "'" + strings.ReplaceAll(filepath.ToSlash(target), "'", "''") + "'"
 	if _, err := db.ExecContext(ctx, "VACUUM INTO "+quoted); err != nil {
 		return fmt.Errorf("创建数据库一致性快照失败: %w", err)
 	}
-	if err := sanitizeSnapshotDatabase(ctx, target); err != nil {
+	if err := sanitizeSnapshotDatabase(ctx, cfg, target); err != nil {
 		return fmt.Errorf("清理数据库快照临时状态失败: %w", err)
 	}
 	return nil
 }
 
-func sanitizeSnapshotDatabase(ctx context.Context, target string) error {
+func sanitizeSnapshotDatabase(ctx context.Context, cfg *config.Config, target string) error {
 	dsn := fmt.Sprintf(
 		"file:%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
 		filepath.ToSlash(target),
@@ -235,6 +236,10 @@ func sanitizeSnapshotDatabase(ctx context.Context, target string) error {
 			return err
 		}
 	}
+	if err := sealSnapshotSSOSecrets(ctx, tx, cfg); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -258,6 +263,56 @@ func sanitizeSnapshotDatabase(ctx context.Context, target string) error {
 		return fmt.Errorf("外键检查失败: table=%s rowid=%v parent=%s foreign_key=%d", table, rowID, parent, foreignKeyID)
 	}
 	return rows.Err()
+}
+
+// sealSnapshotSSOSecrets 兜底确保导出的数据库快照中不存在明文 sso_providers.client_secret。
+func sealSnapshotSSOSecrets(ctx context.Context, tx *sql.Tx, cfg *config.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, client_secret FROM sso_providers WHERE client_secret != ''`)
+	if err != nil {
+		// 兼容旧版尚未建表的快照。
+		if strings.Contains(err.Error(), "no such table") {
+			return nil
+		}
+		return err
+	}
+	type pending struct {
+		id     string
+		secret string
+	}
+	var plaintextRows []pending
+	for rows.Next() {
+		var item pending
+		if err := rows.Scan(&item.id, &item.secret); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !security.IsEncryptedSecret(item.secret) {
+			plaintextRows = append(plaintextRows, item)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(plaintextRows) == 0 {
+		return nil
+	}
+	box := security.NewSecretBox(cfg.Data.Dir, cfg.Security.MasterKey)
+	for _, item := range plaintextRows {
+		sealed, err := box.EncryptString(item.id, item.secret)
+		if err != nil {
+			return fmt.Errorf("加密导出快照 SSO 密钥失败: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sso_providers SET client_secret = ? WHERE id = ?`, sealed, item.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type keyFile struct {

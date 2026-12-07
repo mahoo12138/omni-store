@@ -79,6 +79,14 @@ func NewSettings(db *sql.DB) *Settings {
 	return &Settings{db: db, store: sso.NewStore(db)}
 }
 
+// NewSettingsWithStore 使用已配置静态加密器的 sso.Store 创建配置存储。
+func NewSettingsWithStore(db *sql.DB, store *sso.Store) *Settings {
+	if store == nil {
+		store = sso.NewStore(db)
+	}
+	return &Settings{db: db, store: store}
+}
+
 // Load 读取默认 OIDC 配置；优先从 sso_providers 读取，不存在时兜底读历史 system_settings。
 func (s *Settings) Load() (*Config, error) {
 	if p, err := s.store.GetLegacyDefault(); err == nil {

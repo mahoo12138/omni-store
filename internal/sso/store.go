@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/omni-store/omnistore/internal/db"
+	"github.com/omni-store/omnistore/internal/security"
 )
 
 const legacyOIDCSettingKey = "oidc_config"
@@ -20,13 +21,47 @@ var (
 
 // Store 管理 sso_providers 表的持久化以及 2.1.0 单 OIDC 配置的平滑自动迁移。
 type Store struct {
-	db     *sql.DB
-	readDB *sql.DB
+	db        *sql.DB
+	readDB    *sql.DB
+	secretBox *security.SecretBox
 }
 
-// NewStore 创建 SSO 提供商存储。
+// NewStore 创建 SSO 提供商存储（未配置加密器时保持兼容，生产环境请通过 NewStoreWithSecretBox 或 SetSecretBox 注入）。
 func NewStore(writeDB *sql.DB) *Store {
 	return &Store{db: writeDB}
+}
+
+// NewStoreWithSecretBox 创建启用 AES-256-GCM 静态加密（以 provider_id 为 AAD）的 SSO 存储。
+func NewStoreWithSecretBox(writeDB *sql.DB, box *security.SecretBox) *Store {
+	return &Store{db: writeDB, secretBox: box}
+}
+
+// SetSecretBox 注入主密钥加解密器，供 client_secret 静态加密与历史明文平滑升级使用。
+func (s *Store) SetSecretBox(box *security.SecretBox) {
+	s.secretBox = box
+}
+
+// HasSecretBox 返回是否已配置静态加密器。
+func (s *Store) HasSecretBox() bool {
+	return s.secretBox != nil
+}
+
+func (s *Store) sealSecret(providerID, plaintext string) (string, error) {
+	if plaintext == "" || s.secretBox == nil {
+		return plaintext, nil
+	}
+	if security.IsEncryptedSecret(plaintext) {
+		return plaintext, nil
+	}
+	return s.secretBox.EncryptString(providerID, plaintext)
+}
+
+func (s *Store) openSecret(providerID, stored string) (string, error) {
+	if stored == "" || s.secretBox == nil {
+		return stored, nil
+	}
+	plain, _, err := s.secretBox.DecryptString(providerID, stored)
+	return plain, err
 }
 
 // SetReadDB 注入只读连接池用于读路径。
@@ -105,7 +140,52 @@ func (s *Store) MigrateLegacyIfNeeded() error {
 	}
 
 	// 2. 迁移存量 users.(oidc_iss, oidc_sub) -> user_sso_identities
-	return s.migrateLegacyUserBindings(now)
+	if err := s.migrateLegacyUserBindings(now); err != nil {
+		return err
+	}
+	// 3. 将存量明文 sso_providers.client_secret 平滑升级为 AES-256-GCM 密文。
+	return s.encryptPlaintextSecrets()
+}
+
+func (s *Store) encryptPlaintextSecrets() error {
+	if s.secretBox == nil {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT id, client_secret FROM sso_providers WHERE client_secret != ''`)
+	if err != nil {
+		return fmt.Errorf("检查存量 SSO 密钥失败: %w", err)
+	}
+	type pendingSecret struct {
+		id     string
+		secret string
+	}
+	var toEncrypt []pendingSecret
+	for rows.Next() {
+		var item pendingSecret
+		if err := rows.Scan(&item.id, &item.secret); err != nil {
+			rows.Close()
+			return err
+		}
+		if !security.IsEncryptedSecret(item.secret) {
+			toEncrypt = append(toEncrypt, item)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, item := range toEncrypt {
+		sealed, err := s.sealSecret(item.id, item.secret)
+		if err != nil {
+			return fmt.Errorf("加密提供商 %s 存量密钥失败: %w", item.id, err)
+		}
+		if _, err := s.db.Exec(`UPDATE sso_providers SET client_secret = ? WHERE id = ?`, sealed, item.id); err != nil {
+			return fmt.Errorf("写回提供商 %s 加密密钥失败: %w", item.id, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) migrateLegacyUserBindings(now time.Time) error {
@@ -185,7 +265,7 @@ const providerColumns = `id, name, type, template, enabled, issuer, client_id, c
   email_field, avatar_field, identifier_filter, auto_link_username, auto_create_users,
   sort_order, created_at, updated_at`
 
-func scanProvider(row interface{ Scan(...any) error }) (*Provider, error) {
+func (s *Store) scanProvider(row interface{ Scan(...any) error }) (*Provider, error) {
 	var p Provider
 	var scopesRaw string
 	err := row.Scan(
@@ -200,6 +280,11 @@ func scanProvider(row interface{ Scan(...any) error }) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	plainSecret, err := s.openSecret(p.ID, p.ClientSecret)
+	if err != nil {
+		return nil, err
+	}
+	p.ClientSecret = plainSecret
 	p.Scopes = decodeScopes(scopesRaw)
 	return &p, nil
 }
@@ -238,10 +323,14 @@ func decodeScopes(raw string) []string {
 func (s *Store) insertProvider(execer interface {
 	Exec(string, ...any) (sql.Result, error)
 }, p *Provider) (*Provider, error) {
-	_, err := execer.Exec(`INSERT INTO sso_providers
+	sealedSecret, err := s.sealSecret(p.ID, p.ClientSecret)
+	if err != nil {
+		return nil, fmt.Errorf("加密 SSO client_secret 失败: %w", err)
+	}
+	_, err = execer.Exec(`INSERT INTO sso_providers
   (`+providerColumns+`)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.Type, p.Template, p.Enabled, p.Issuer, p.ClientID, p.ClientSecret,
+		p.ID, p.Name, p.Type, p.Template, p.Enabled, p.Issuer, p.ClientID, sealedSecret,
 		p.AuthURL, p.TokenURL, p.UserInfoURL, encodeScopes(p.Scopes), p.IdentifierField, p.DisplayNameField,
 		p.EmailField, p.AvatarField, p.IdentifierFilter, p.AutoLinkUsername, p.AutoCreateUsers,
 		p.SortOrder, p.CreatedAt, p.UpdatedAt,
@@ -264,7 +353,7 @@ func (s *Store) List() ([]*Provider, error) {
 	defer rows.Close()
 	out := make([]*Provider, 0)
 	for rows.Next() {
-		p, err := scanProvider(rows)
+		p, err := s.scanProvider(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -282,7 +371,7 @@ func (s *Store) ListEnabled() ([]*Provider, error) {
 	defer rows.Close()
 	out := make([]*Provider, 0)
 	for rows.Next() {
-		p, err := scanProvider(rows)
+		p, err := s.scanProvider(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -318,7 +407,7 @@ func (s *Store) HasAnyEnabled() (bool, error) {
 
 // Get 按 ID 读取单个提供商。
 func (s *Store) Get(id string) (*Provider, error) {
-	return scanProvider(s.reader().QueryRow(`SELECT `+providerColumns+` FROM sso_providers WHERE id = ?`, strings.TrimSpace(id)))
+	return s.scanProvider(s.reader().QueryRow(`SELECT `+providerColumns+` FROM sso_providers WHERE id = ?`, strings.TrimSpace(id)))
 }
 
 // GetLegacyDefault 读取供 2.1.0 兼容路由使用的默认 OIDC 提供商：
@@ -329,7 +418,7 @@ func (s *Store) GetLegacyDefault() (*Provider, error) {
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
-	return scanProvider(s.reader().QueryRow(`SELECT ` + providerColumns + ` FROM sso_providers
+	return s.scanProvider(s.reader().QueryRow(`SELECT ` + providerColumns + ` FROM sso_providers
 	  WHERE type = 'oidc' AND enabled = 1 ORDER BY sort_order ASC, created_at ASC, id ASC LIMIT 1`))
 }
 
@@ -369,13 +458,17 @@ func (s *Store) Update(id string, p *Provider) (*Provider, error) {
 		return nil, err
 	}
 	copyP.UpdatedAt = time.Now().UTC()
+	sealedSecret, err := s.sealSecret(existing.ID, copyP.ClientSecret)
+	if err != nil {
+		return nil, fmt.Errorf("加密 SSO client_secret 失败: %w", err)
+	}
 	res, err := s.db.Exec(`UPDATE sso_providers SET
   name = ?, type = ?, template = ?, enabled = ?, issuer = ?, client_id = ?, client_secret = ?,
   auth_url = ?, token_url = ?, user_info_url = ?, scopes = ?, identifier_field = ?,
   display_name_field = ?, email_field = ?, avatar_field = ?, identifier_filter = ?,
   auto_link_username = ?, auto_create_users = ?, sort_order = ?, updated_at = ?
   WHERE id = ?`,
-		copyP.Name, copyP.Type, copyP.Template, copyP.Enabled, copyP.Issuer, copyP.ClientID, copyP.ClientSecret,
+		copyP.Name, copyP.Type, copyP.Template, copyP.Enabled, copyP.Issuer, copyP.ClientID, sealedSecret,
 		copyP.AuthURL, copyP.TokenURL, copyP.UserInfoURL, encodeScopes(copyP.Scopes), copyP.IdentifierField,
 		copyP.DisplayNameField, copyP.EmailField, copyP.AvatarField, copyP.IdentifierFilter,
 		copyP.AutoLinkUsername, copyP.AutoCreateUsers, copyP.SortOrder, copyP.UpdatedAt, existing.ID,
@@ -441,11 +534,15 @@ func (s *Store) UpsertLegacyDefault(p *Provider) (*Provider, error) {
 	copyP.AutoCreateUsers = p.AutoCreateUsers
 	copyP.Normalize()
 	copyP.UpdatedAt = time.Now().UTC()
+	sealedSecret, err := s.sealSecret(LegacyDefaultProviderID, copyP.ClientSecret)
+	if err != nil {
+		return nil, fmt.Errorf("加密 SSO client_secret 失败: %w", err)
+	}
 	_, err = s.db.Exec(`UPDATE sso_providers SET
   enabled = ?, issuer = ?, client_id = ?, client_secret = ?, scopes = ?,
   auto_link_username = ?, auto_create_users = ?, updated_at = ?
   WHERE id = ?`,
-		copyP.Enabled, copyP.Issuer, copyP.ClientID, copyP.ClientSecret, encodeScopes(copyP.Scopes),
+		copyP.Enabled, copyP.Issuer, copyP.ClientID, sealedSecret, encodeScopes(copyP.Scopes),
 		copyP.AutoLinkUsername, copyP.AutoCreateUsers, copyP.UpdatedAt, LegacyDefaultProviderID,
 	)
 	if err != nil {
