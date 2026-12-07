@@ -25,6 +25,10 @@ security:
     max_failures_per_ip: 50
     max_failures_per_username: 10
 
+sso:
+  # 本地/CI 隔离测试环境中 E2E fake IdP 监听 127.0.0.1 随机端口。
+  allow_private_networks: true
+
 upload:
   max_file_size_mb: 64
 

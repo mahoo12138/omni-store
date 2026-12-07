@@ -126,12 +126,12 @@ type Service struct {
 }
 
 func NewService(db *sql.DB, srcSvc *sources.Service, fileSvc *files.Service, publicURL string) *Service {
-	limiter := newUnlockLimiter(unlockWindow, unlockMaxPerShare, unlockMaxPerIP, unlockMaxTrackedKeys)
-	limiter.maxGlobalPerShare = unlockMaxGlobalPerShare
-	return &Service{
+	svc := &Service{
 		db: db, sources: srcSvc, files: fileSvc, publicURL: strings.TrimRight(publicURL, "/"),
-		limiter: limiter,
+		limiter: newUnlockLimiter(unlockWindow, unlockMaxPerShare, unlockMaxPerIP, unlockMaxTrackedKeys),
 	}
+	svc.limiter.maxGlobalPerShare = unlockMaxGlobalPerShare
+	return svc
 }
 
 // SetReadDB 注入只读连接池用于热路径分享查询。

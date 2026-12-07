@@ -71,10 +71,10 @@ const maxSupportedFormatVersion = 3
 var (
 	// 备份恢复防 Zip Bomb 解压上限（包内变量便于测试注入小阈值验证拦截逻辑）。
 	maxRestoreEntries       = 256
-	maxRestoreManifestBytes = int64(4) << 20  // 4 MiB（manifest / effective-config / RESTORE.md）
-	maxRestoreKeyFileBytes  = int64(1) << 20  // 1 MiB（单个密钥文件）
-	maxRestoreDatabaseBytes = int64(4) << 30  // 4 GiB（SQLite 快照）
-	maxRestoreTotalBytes    = int64(5) << 30  // 5 GiB（单次恢复解压总上限）
+	maxRestoreManifestBytes = int64(4) << 20 // 4 MiB（manifest / effective-config / RESTORE.md）
+	maxRestoreKeyFileBytes  = int64(1) << 20 // 1 MiB（单个密钥文件）
+	maxRestoreDatabaseBytes = int64(4) << 30 // 4 GiB（SQLite 快照）
+	maxRestoreTotalBytes    = int64(5) << 30 // 5 GiB（单次恢复解压总上限）
 )
 
 // Restore 执行离线恢复。db 必须已经关闭（CLI 在调用前不打开数据库）。

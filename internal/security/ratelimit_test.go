@@ -51,4 +51,31 @@ func TestWindowLimiterCheckAndRecord(t *testing.T) {
 	if ok, _ := rl.Check("1.2.3.4"); !ok {
 		t.Fatal("Reset should restore access")
 	}
+
+	// 验证 Allow 超限分支、空键规范化、默认参数钳位与 nil 接收者安全。
+	if ok, _ := rl.Allow("  "); !ok {
+		t.Fatal("first Allow for blank key should succeed")
+	}
+	if ok, _ := rl.Allow(""); !ok {
+		t.Fatal("second Allow for blank key should succeed")
+	}
+	if ok, retry := rl.Allow(""); ok || retry <= 0 {
+		t.Fatalf("third Allow should block with retryAfter, got ok=%v retry=%v", ok, retry)
+	}
+
+	clamped := NewWindowLimiter(0, 0, 0)
+	clamped.SetNow(nil)
+	if ok, _ := clamped.Allow("k"); !ok {
+		t.Fatal("clamped limiter should allow initial call")
+	}
+
+	var nilRL *WindowLimiter
+	if ok, _ := nilRL.Allow("k"); !ok {
+		t.Fatal("nil limiter Allow should pass")
+	}
+	if ok, _ := nilRL.Check("k"); !ok {
+		t.Fatal("nil limiter Check should pass")
+	}
+	nilRL.Record("k")
+	nilRL.Reset("k")
 }

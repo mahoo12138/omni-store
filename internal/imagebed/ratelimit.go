@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	rateLimitWindow       = time.Hour
-	rateLimitMaxKeys      = 10000
+	rateLimitWindow        = time.Hour
+	rateLimitMaxKeys       = 10000
 	rateLimitSweepInterval = time.Minute
 )
 

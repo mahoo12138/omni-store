@@ -64,32 +64,32 @@ type Deps struct {
 
 // Server 聚合 HTTP 层依赖。
 type Server struct {
-	cfg            *config.Config
-	db             *sql.DB
-	logger         *slog.Logger
-	users          *users.Service
-	sources        *sources.Service
-	files          *files.Service
-	public         *publicdisk.Service
-	shares         *shares.Service
-	sessions       *auth.Sessions
-	loginLimiter   *auth.LoginLimiter
-	tokens         *auth.Tokens
-	imagebed       *imagebed.Service
-	anonLimiter    *imagebed.RateLimiter
-	capabilities   *capabilities.Service
-	staticassets   *staticassets.Service
-	operations     *operations.Service
-	audit          *audit.Logger
-	proxy          *security.ProxyResolver
-	oidcSettings   *oidc.Settings
+	cfg                *config.Config
+	db                 *sql.DB
+	logger             *slog.Logger
+	users              *users.Service
+	sources            *sources.Service
+	files              *files.Service
+	public             *publicdisk.Service
+	shares             *shares.Service
+	sessions           *auth.Sessions
+	loginLimiter       *auth.LoginLimiter
+	tokens             *auth.Tokens
+	imagebed           *imagebed.Service
+	anonLimiter        *imagebed.RateLimiter
+	capabilities       *capabilities.Service
+	staticassets       *staticassets.Service
+	operations         *operations.Service
+	audit              *audit.Logger
+	proxy              *security.ProxyResolver
+	oidcSettings       *oidc.Settings
 	ssoStore           *sso.Store
 	ssoMu              sync.Mutex
 	ssoClients         map[string]cachedSSOClient
 	ssoFlowKey         []byte
-	s3Keys         *s3api.Credentials
-	s3Multipart    *s3api.MultipartStore
-	s3Handler      http.Handler
+	s3Keys             *s3api.Credentials
+	s3Multipart        *s3api.MultipartStore
+	s3Handler          http.Handler
 	lifecycle          *lifecycle.Manager
 	bootstrapToken     string
 	archiveUserLimiter *security.WindowLimiter
@@ -194,30 +194,30 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 		ssoFlowKey = randomKey32()
 	}
 	s := &Server{
-		cfg:            cfg,
-		db:             deps.DB,
-		logger:         logger,
-		users:          deps.Users,
-		sources:        deps.Sources,
-		files:          deps.Files,
-		public:         deps.Public,
-		shares:         deps.Shares,
-		sessions:       deps.Sessions,
-		loginLimiter:   deps.LoginLimiter,
-		tokens:         deps.Tokens,
-		imagebed:       deps.ImageBed,
-		anonLimiter:    deps.AnonLimiter,
-		capabilities:   deps.Capabilities,
-		staticassets:   deps.StaticAssets,
-		operations:     deps.Operations,
-		audit:          deps.Audit,
-		proxy:          deps.Proxy,
-		oidcSettings:   oidcSettings,
-		ssoStore:       ssoStore,
-		ssoClients:     make(map[string]cachedSSOClient),
-		ssoFlowKey:     ssoFlowKey,
-		s3Keys:         deps.S3Keys,
-		s3Multipart:    deps.S3Multipart,
+		cfg:                cfg,
+		db:                 deps.DB,
+		logger:             logger,
+		users:              deps.Users,
+		sources:            deps.Sources,
+		files:              deps.Files,
+		public:             deps.Public,
+		shares:             deps.Shares,
+		sessions:           deps.Sessions,
+		loginLimiter:       deps.LoginLimiter,
+		tokens:             deps.Tokens,
+		imagebed:           deps.ImageBed,
+		anonLimiter:        deps.AnonLimiter,
+		capabilities:       deps.Capabilities,
+		staticassets:       deps.StaticAssets,
+		operations:         deps.Operations,
+		audit:              deps.Audit,
+		proxy:              deps.Proxy,
+		oidcSettings:       oidcSettings,
+		ssoStore:           ssoStore,
+		ssoClients:         make(map[string]cachedSSOClient),
+		ssoFlowKey:         ssoFlowKey,
+		s3Keys:             deps.S3Keys,
+		s3Multipart:        deps.S3Multipart,
 		lifecycle:          deps.Lifecycle,
 		bootstrapToken:     bootstrapToken,
 		archiveUserLimiter: security.NewWindowLimiter(10*time.Minute, 20, 4096),
