@@ -2,6 +2,7 @@ package imagebed
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
@@ -102,6 +103,39 @@ func TestRateLimiterEnforcesPerIPWindowAndConcurrency(t *testing.T) {
 	group.Wait()
 	if accepted.Load() != 10 {
 		t.Fatalf("concurrent accepted=%d want=10", accepted.Load())
+	}
+}
+
+func TestRateLimiterSweepsExpiredEntriesAndCapsCapacity(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	limiter := NewRateLimiter(5)
+	limiter.maxKeys = 8
+	limiter.now = func() time.Time { return now }
+
+	// 高基数不同 IP 访问时，map 容量必须被严格限制在 maxKeys 以内。
+	for i := 0; i < 30; i++ {
+		now = now.Add(time.Millisecond)
+		if !limiter.Allow(fmt.Sprintf("198.51.100.%d", i)) {
+			t.Fatalf("expected allow for new IP %d", i)
+		}
+	}
+	limiter.mu.Lock()
+	cappedLen := len(limiter.counts)
+	limiter.mu.Unlock()
+	if cappedLen > 8 {
+		t.Fatalf("counts map leaked past maxKeys: len=%d want <= 8", cappedLen)
+	}
+
+	// 超过 1 小时窗口后，清扫应删除全部历史过期 IP（不再因 len(v)>=1 永久残留）。
+	now = now.Add(2 * time.Hour)
+	if !limiter.Allow("203.0.113.1") {
+		t.Fatal("expected allow after expiry")
+	}
+	limiter.mu.Lock()
+	afterSweepLen := len(limiter.counts)
+	limiter.mu.Unlock()
+	if afterSweepLen != 1 {
+		t.Fatalf("expired entries were not purged: len=%d want 1", afterSweepLen)
 	}
 }
 
