@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+
+	"github.com/omni-store/omnistore/internal/security"
 )
 
-const userContentCSP = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'"
+const userContentCSP = security.UserContentCSP
 
 // setUserContentHeaders isolates files supplied by users from the application
 // origin. Active document types are always downloaded, even when callers ask
@@ -53,28 +55,5 @@ func detectUserContentType(content io.ReadSeeker, filename string) (string, erro
 }
 
 func isActiveContentType(contentType string) bool {
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		mediaType = strings.TrimSpace(strings.ToLower(strings.Split(contentType, ";")[0]))
-	} else {
-		mediaType = strings.ToLower(mediaType)
-	}
-
-	if strings.HasSuffix(mediaType, "+xml") {
-		return true
-	}
-	switch mediaType {
-	case "text/html",
-		"application/xhtml+xml",
-		"image/svg+xml",
-		"text/xml",
-		"application/xml",
-		"text/javascript",
-		"application/javascript",
-		"application/ecmascript",
-		"text/ecmascript":
-		return true
-	default:
-		return false
-	}
+	return security.IsActiveContentType(contentType)
 }

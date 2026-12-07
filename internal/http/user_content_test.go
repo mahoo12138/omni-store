@@ -2,11 +2,15 @@ package httpserver
 
 import (
 	"bytes"
+	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/omni-store/omnistore/internal/config"
 )
 
 func TestSetUserContentHeadersBlocksActiveInlineContent(t *testing.T) {
@@ -69,5 +73,37 @@ func TestWithSecurityHeadersAppliesToAllResponses(t *testing.T) {
 	}
 	if got := response.Header().Get("X-Frame-Options"); got != "DENY" {
 		t.Fatalf("X-Frame-Options=%q", got)
+	}
+}
+
+func TestS3ServerWrapsSecurityHeadersAndRecover(t *testing.T) {
+	s := &Server{
+		cfg:    config.Default(),
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		s3Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/panic" {
+				panic("s3 boom")
+			}
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	srv := s.S3Server()
+
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ok", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200", rec.Code)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options=%q", got)
+	}
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options=%q", got)
+	}
+
+	panicRec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(panicRec, httptest.NewRequest(http.MethodGet, "/panic", nil))
+	if panicRec.Code != http.StatusInternalServerError {
+		t.Fatalf("panic status=%d want 500", panicRec.Code)
 	}
 }

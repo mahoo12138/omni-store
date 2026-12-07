@@ -454,8 +454,11 @@ func (s *Server) ImageBed() *imagebed.Service {
 
 // S3Server 返回仅承载 S3 Path-style API 的专用 HTTP Server。
 func (s *Server) S3Server() *http.Server {
+	var handler http.Handler = s.s3Handler
+	handler = WithRecover(s.logger, handler)
+	handler = WithSecurityHeaders(handler)
 	return &http.Server{
-		Addr: s.cfg.Server.S3Addr, Handler: s.s3Handler,
+		Addr: s.cfg.Server.S3Addr, Handler: handler,
 		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
 	}
 }

@@ -371,6 +371,8 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, src *models.
 	if strings.HasSuffix(key, "/") {
 		entry, err := h.files.Stat(src, key)
 		if err == nil && entry.Type == files.TypeDir {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Security-Policy", security.UserContentCSP)
 			w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
 			w.Header().Set("Content-Length", "0")
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -401,13 +403,41 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, src *models.
 		h.writeError(w, r, http.StatusInternalServerError, "InternalError", "读取对象失败", key)
 		return
 	}
+	contentType := mime.TypeByExtension(strings.ToLower(path.Ext(key)))
+	forceAttachment := false
+	if contentType == "" {
+		// 对无扩展名或未知扩展名文件嗅探首 512 字节，若检测到 HTML/SVG/XML/JS 等活动内容则强制附件下载。
+		buf := make([]byte, 512)
+		n, readErr := f.Read(buf)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			h.writeError(w, r, http.StatusInternalServerError, "InternalError", "读取对象失败", key)
+			return
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			h.writeError(w, r, http.StatusInternalServerError, "InternalError", "读取对象失败", key)
+			return
+		}
+		sniffed := http.DetectContentType(buf[:n])
+		if security.IsActiveContentType(sniffed) {
+			forceAttachment = true
+		}
+		contentType = "application/octet-stream"
+	} else if security.IsActiveContentType(contentType) {
+		forceAttachment = true
+	}
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Accept-Ranges", "bytes")
-	contentType := mime.TypeByExtension(path.Ext(key))
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
 	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", security.UserContentCSP)
+	if forceAttachment {
+		filename := security.SanitizeHeaderFilename(path.Base(key))
+		disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+		if disposition == "" {
+			disposition = "attachment"
+		}
+		w.Header().Set("Content-Disposition", disposition)
+	}
 	http.ServeContent(w, r, path.Base(key), info.ModTime(), f)
 }
 

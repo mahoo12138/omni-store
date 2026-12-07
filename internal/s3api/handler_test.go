@@ -336,3 +336,46 @@ func TestCRC64NVMEKnownVector(t *testing.T) {
 		t.Fatalf("CRC64NVME=%s", actual)
 	}
 }
+
+func TestS3GetObjectIsolatesActiveContentAndSetsSecurityHeaders(t *testing.T) {
+	f := newS3Fixture(t)
+	cases := []struct {
+		name           string
+		key            string
+		body           string
+		wantAttachment bool
+	}{
+		{name: "html", key: "xss.html", body: "<script>alert(1)</script>", wantAttachment: true},
+		{name: "svg", key: "xss.svg", body: `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`, wantAttachment: true},
+		{name: "xml", key: "data.xml", body: `<?xml version="1.0"?><x/>`, wantAttachment: true},
+		{name: "js", key: "payload.js", body: "alert(1)", wantAttachment: true},
+		{name: "extensionless html", key: "noext", body: "<!doctype html><script>alert(1)</script>", wantAttachment: true},
+		{name: "plain text", key: "readme.txt", body: "hello plain", wantAttachment: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(f.root, tc.key), []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			resp := perform(f.handler, f.signedRequest(t, http.MethodGet, "http://s3.test/"+f.bucket+"/"+tc.key, nil))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+			}
+			if got := resp.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("X-Content-Type-Options=%q want nosniff", got)
+			}
+			if got := resp.Header().Get("Content-Security-Policy"); got != security.UserContentCSP {
+				t.Fatalf("Content-Security-Policy=%q want %q", got, security.UserContentCSP)
+			}
+			cd := resp.Header().Get("Content-Disposition")
+			if tc.wantAttachment {
+				if !strings.HasPrefix(cd, "attachment") {
+					t.Fatalf("Content-Disposition=%q want attachment prefix", cd)
+				}
+			} else if cd != "" {
+				t.Fatalf("Content-Disposition=%q want empty for non-active file", cd)
+			}
+		})
+	}
+}
