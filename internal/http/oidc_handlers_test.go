@@ -230,9 +230,13 @@ func TestOIDCDisabledRedirectsToError(t *testing.T) {
 	assertOIDCRedirectError(t, callback, oidcErrStateMismatch)
 }
 
+func allowLocalSSO(cfg *config.Config) {
+	cfg.SSO.AllowPrivateNetworks = true
+}
+
 func TestOIDCJITLoginFlow(t *testing.T) {
 	idp := newFakeIDP(t)
-	server, s := newAuthIntegrationServerWithConfig(t, nil)
+	server, s := newAuthIntegrationServerWithConfig(t, allowLocalSSO)
 	// 预置管理员（setup 接口要求空表，JIT 用户存在后不可再用）。
 	if _, err := s.users.Create("admin", "", "admin-password", models.RoleSuperAdmin); err != nil {
 		t.Fatal(err)
@@ -298,7 +302,7 @@ func TestOIDCJITLoginFlow(t *testing.T) {
 
 func TestOIDCAutoLinkAndProtectionRules(t *testing.T) {
 	idp := newFakeIDP(t)
-	server, s := newAuthIntegrationServerWithConfig(t, nil)
+	server, s := newAuthIntegrationServerWithConfig(t, allowLocalSSO)
 	member, err := s.users.Create("carol", "", "carol-password", models.RoleUser)
 	if err != nil {
 		t.Fatal(err)
@@ -349,7 +353,7 @@ func TestOIDCAutoLinkAndProtectionRules(t *testing.T) {
 
 func TestOIDCFlowValidation(t *testing.T) {
 	idp := newFakeIDP(t)
-	server, s := newAuthIntegrationServerWithConfig(t, nil)
+	server, s := newAuthIntegrationServerWithConfig(t, allowLocalSSO)
 	configureOIDC(t, s, func(c *oidc.Config) {
 		c.Issuer = idp.issuer
 		c.AutoCreateUsers = true
@@ -400,7 +404,7 @@ func TestOIDCFlowValidation(t *testing.T) {
 
 func TestOIDCBindFlow(t *testing.T) {
 	idp := newFakeIDP(t)
-	server, s := newAuthIntegrationServerWithConfig(t, nil)
+	server, s := newAuthIntegrationServerWithConfig(t, allowLocalSSO)
 	configureOIDC(t, s, func(c *oidc.Config) { c.Issuer = idp.issuer })
 
 	// 管理员密码登录后发起绑定。
@@ -458,6 +462,7 @@ func TestOIDCBindFlow(t *testing.T) {
 func TestOIDCRateLimitOnCallback(t *testing.T) {
 	idp := newFakeIDP(t)
 	server, s := newAuthIntegrationServerWithConfig(t, func(cfg *config.Config) {
+		cfg.SSO.AllowPrivateNetworks = true
 		cfg.Security.LoginRateLimit.WindowMinutes = 1
 		cfg.Security.LoginRateLimit.MaxFailuresPerIP = 2
 	})
@@ -478,7 +483,7 @@ func TestOIDCRateLimitOnCallback(t *testing.T) {
 }
 
 func TestAdminOIDCConfigAPI(t *testing.T) {
-	server, s := newAuthIntegrationServerWithConfig(t, nil)
+	server, s := newAuthIntegrationServerWithConfig(t, allowLocalSSO)
 
 	// 未认证不可访问；setup 需在创建普通用户之前。
 	anonGet := serveTestRequest(t, server.Handler, http.MethodGet, "/api/v1/admin/oidc", "", nil, "")
@@ -549,5 +554,35 @@ func TestAdminOIDCConfigAPI(t *testing.T) {
 		`{"issuer":"http://127.0.0.1:1"}`, adminCookie, adminCSRF)
 	if testBad.Code != http.StatusOK || !strings.Contains(testBad.Body.String(), `"ok":false`) {
 		t.Fatalf("probe should fail gracefully: %d %s", testBad.Code, testBad.Body.String())
+	}
+	if strings.Contains(testBad.Body.String(), "127.0.0.1") || strings.Contains(testBad.Body.String(), "dial tcp") {
+		t.Fatalf("probe leaked internal network error details: %s", testBad.Body.String())
+	}
+}
+
+func TestAdminSSOProbeBlocksSSRFByDefault(t *testing.T) {
+	idp := newFakeIDP(t)
+	// 默认配置未开启 sso.allow_private_networks。
+	server, _ := newAuthIntegrationServerWithConfig(t, nil)
+	setup := serveTestRequest(t, server.Handler, http.MethodPost, "/api/v1/setup/admin",
+		`{"username":"admin","display_name":"Admin","password":"admin-password","bootstrap_token":"integration-bootstrap-token"}`, nil, "")
+	if setup.Code != http.StatusOK {
+		t.Fatalf("setup status=%d", setup.Code)
+	}
+	login := serveTestRequest(t, server.Handler, http.MethodPost, "/api/v1/auth/login",
+		`{"username":"admin","password":"admin-password"}`, nil, "")
+	adminCookie, adminCSRF := parseLoginResponse(t, login)
+
+	for _, body := range []string{
+		`{"type":"oidc","issuer":"` + idp.issuer + `"}`,
+		`{"type":"oidc","issuer":"http://169.254.169.254/latest/meta-data"}`,
+	} {
+		rec := serveTestRequest(t, server.Handler, http.MethodPost, "/api/v1/admin/sso/providers/test", body, adminCookie, adminCSRF)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":false`) {
+			t.Fatalf("expected SSRF probe rejection for %s, got %d %s", body, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "dial tcp") || strings.Contains(rec.Body.String(), "169.254.169.254") {
+			t.Fatalf("SSRF error leaked raw network detail: %s", rec.Body.String())
+		}
 	}
 }

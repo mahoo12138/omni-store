@@ -111,10 +111,10 @@ func ValidateID(id string) error {
 	return nil
 }
 
-// ValidateHTTPURL 校验外部端点地址（仅允许 http / https）。
+// ValidateHTTPURL 校验外部端点地址（仅允许 http / https，且不允许内嵌凭据）。
 func ValidateHTTPURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return fmt.Errorf("地址无效（须为 http/https URL）")
 	}
 	return nil

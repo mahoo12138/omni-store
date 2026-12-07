@@ -3,12 +3,14 @@ package oidc
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	coreosoidc "github.com/coreos/go-oidc/v3/oidc"
+	"github.com/omni-store/omnistore/internal/security"
 	"golang.org/x/oauth2"
 )
 
@@ -24,6 +26,7 @@ type Client struct {
 	scopes       []string
 	endpoint     oauth2.Endpoint
 	verifier     *coreosoidc.IDTokenVerifier
+	httpClient   *http.Client
 }
 
 // Claims 是登录所需的 ID token 声明子集。
@@ -40,9 +43,10 @@ type Claims struct {
 // NewClient 连接 IdP 完成 discovery 并构建 ID token 验证器。
 func NewClient(ctx context.Context, cfg *Config) (*Client, error) {
 	issuer := strings.TrimSpace(cfg.Issuer)
+	httpClient := security.NewSafeHTTPClient(discoveryTimeout, false)
 	discoveryCtx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()
-	discoveryCtx = coreosoidc.ClientContext(discoveryCtx, &http.Client{Timeout: discoveryTimeout})
+	discoveryCtx = coreosoidc.ClientContext(discoveryCtx, httpClient)
 	provider, err := coreosoidc.NewProvider(discoveryCtx, issuer)
 	if err != nil {
 		return nil, fmt.Errorf("连接身份提供方失败: %w", err)
@@ -59,6 +63,7 @@ func NewClient(ctx context.Context, cfg *Config) (*Client, error) {
 			// issuer 一致性仍由 discovery 响应与 ID token iss 声明保证。
 			SkipIssuerCheck: !strings.HasPrefix(issuer, "https://"),
 		}),
+		httpClient: httpClient,
 	}, nil
 }
 
@@ -69,7 +74,12 @@ func (c *Client) AuthURL(redirectURI, state, nonce string) string {
 
 // Exchange 用授权码换取 ID token 并验签（签名、aud、exp、iss），nonce 由调用方传入比对。
 func (c *Client) Exchange(ctx context.Context, code, redirectURI, expectedNonce string) (*Claims, error) {
-	token, err := c.oauth2Config(redirectURI).Exchange(ctx, code)
+	reqCtx, cancel := context.WithTimeout(ctx, discoveryTimeout)
+	defer cancel()
+	if c.httpClient != nil {
+		reqCtx = context.WithValue(reqCtx, oauth2.HTTPClient, c.httpClient)
+	}
+	token, err := c.oauth2Config(redirectURI).Exchange(reqCtx, code)
 	if err != nil {
 		return nil, fmt.Errorf("授权码交换失败: %w", err)
 	}
@@ -108,10 +118,13 @@ func (c *Client) oauth2Config(redirectURI string) *oauth2.Config {
 func Probe(ctx context.Context, issuer string) (authorization, token string, err error) {
 	discoveryCtx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()
-	discoveryCtx = coreosoidc.ClientContext(discoveryCtx, &http.Client{Timeout: discoveryTimeout})
+	discoveryCtx = coreosoidc.ClientContext(discoveryCtx, security.NewSafeHTTPClient(discoveryTimeout, false))
 	provider, err := coreosoidc.NewProvider(discoveryCtx, strings.TrimSpace(issuer))
 	if err != nil {
-		return "", "", fmt.Errorf("连接身份提供方失败: %w", err)
+		if errors.Is(err, security.ErrSSRFBlocked) {
+			return "", "", fmt.Errorf("目标地址不被允许访问")
+		}
+		return "", "", fmt.Errorf("无法连接身份提供方或发现文档无效")
 	}
 	endpoint := provider.Endpoint()
 	return endpoint.AuthURL, endpoint.TokenURL, nil

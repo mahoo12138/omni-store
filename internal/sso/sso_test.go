@@ -141,12 +141,46 @@ func TestOAuth2ClientExchangeAndProbe(t *testing.T) {
 		AvatarField:      "avatar_url",
 	}
 
-	probe := Probe(context.Background(), p)
+	// 默认安全策略必须拒绝环回地址（防 SSRF），且不向调用方回显底层拨号错误。
+	blockedProbe := Probe(context.Background(), p)
+	if blockedProbe.OK {
+		t.Fatalf("expected default probe to block loopback SSRF, got %+v", blockedProbe)
+	}
+	defaultClient, err := NewClient(context.Background(), p)
+	if err != nil {
+		t.Fatalf("construct oauth2 client: %v", err)
+	}
+	if _, err := defaultClient.Exchange(context.Background(), "code-1", "http://example.test/api/v1/auth/sso/github/callback", ""); err == nil {
+		t.Fatal("expected default oauth2 Exchange to block loopback SSRF")
+	}
+	// 云元数据地址即使开启 AllowPrivateNetworks 也必须被拒绝。
+	metadataProbe := ProbeWithOptions(context.Background(), &Provider{
+		Type:   TypeOIDC,
+		Issuer: "http://169.254.169.254/latest/meta-data",
+	}, ClientOptions{AllowPrivateNetworks: true})
+	if metadataProbe.OK {
+		t.Fatalf("expected cloud metadata SSRF to stay blocked even with AllowPrivateNetworks, got %+v", metadataProbe)
+	}
+	// OIDC 发现不允许跟随 HTTP 重定向。
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/authorize", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+	redirectProbe := ProbeWithOptions(context.Background(), &Provider{
+		Type:   TypeOIDC,
+		Issuer: redirectSrv.URL,
+	}, ClientOptions{AllowPrivateNetworks: true})
+	if redirectProbe.OK {
+		t.Fatalf("expected OIDC discovery redirect to be rejected, got %+v", redirectProbe)
+	}
+
+	privateOpts := ClientOptions{AllowPrivateNetworks: true}
+	probe := ProbeWithOptions(context.Background(), p, privateOpts)
 	if !probe.OK {
 		t.Fatalf("expected oauth2 probe ok, got %+v", probe)
 	}
 
-	client, err := NewClient(context.Background(), p)
+	client, err := NewClientWithOptions(context.Background(), p, privateOpts)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}

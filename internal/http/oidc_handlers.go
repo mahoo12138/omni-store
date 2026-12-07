@@ -77,9 +77,19 @@ func (s *Server) publicSSOProviders() []sso.PublicProvider {
 	return list
 }
 
+func (s *Server) ssoClientOptions() sso.ClientOptions {
+	return sso.ClientOptions{
+		AllowPrivateNetworks: s.cfg != nil && s.cfg.SSO.AllowPrivateNetworks,
+	}
+}
+
 // ssoClientFor 按提供商 ID 与配置指纹缓存协议客户端，避免每次登录重复 discovery。
 func (s *Server) ssoClientFor(p *sso.Provider) (*sso.Client, error) {
+	opts := s.ssoClientOptions()
 	fingerprint := sso.ClientFingerprint(p)
+	if opts.AllowPrivateNetworks {
+		fingerprint += "|private=1"
+	}
 	s.ssoMu.Lock()
 	if cached, ok := s.ssoClients[p.ID]; ok && cached.client != nil && cached.fingerprint == fingerprint {
 		s.ssoMu.Unlock()
@@ -87,7 +97,7 @@ func (s *Server) ssoClientFor(p *sso.Provider) (*sso.Client, error) {
 	}
 	s.ssoMu.Unlock()
 
-	client, err := sso.NewClient(context.Background(), p)
+	client, err := sso.NewClientWithOptions(context.Background(), p, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -686,7 +696,7 @@ func (s *Server) handleAdminTestSSOProvider(w http.ResponseWriter, r *http.Reque
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	WriteData(w, r, sso.Probe(ctx, p))
+	WriteData(w, r, sso.ProbeWithOptions(ctx, p, s.ssoClientOptions()))
 }
 
 // --- 2.1.0 管理员单 OIDC 兼容接口 ---
@@ -784,7 +794,7 @@ func (s *Server) handleAdminTestOIDC(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	WriteData(w, r, sso.Probe(ctx, &sso.Provider{Type: sso.TypeOIDC, Issuer: issuer}))
+	WriteData(w, r, sso.ProbeWithOptions(ctx, &sso.Provider{Type: sso.TypeOIDC, Issuer: issuer}, s.ssoClientOptions()))
 }
 
 // --- 用户自助与管理员多提供商绑定/解绑 ---

@@ -20,6 +20,7 @@ type Config struct {
 	Data     DataConfig     `yaml:"data"`
 	Database DatabaseConfig `yaml:"database"`
 	Security SecurityConfig `yaml:"security"`
+	SSO      SSOConfig      `yaml:"sso"`
 	Upload   UploadConfig   `yaml:"upload"`
 	ImageBed ImageBedConfig `yaml:"image_bed"`
 	Audit    AuditConfig    `yaml:"audit"`
@@ -58,6 +59,12 @@ type LoginRateLimitConfig struct {
 	WindowMinutes          int  `yaml:"window_minutes"`
 	MaxFailuresPerIP       int  `yaml:"max_failures_per_ip"`
 	MaxFailuresPerUsername int  `yaml:"max_failures_per_username"`
+}
+
+type SSOConfig struct {
+	// AllowPrivateNetworks 允许 SSO 探测/发现/令牌交换访问内网与环回地址（自托管内网 IdP 场景）；
+	// 默认 false，仅允许公网地址，始终禁止链路本地与云元数据网段。
+	AllowPrivateNetworks bool `yaml:"allow_private_networks"`
 }
 
 type UploadConfig struct {
@@ -206,6 +213,7 @@ func applyEnvOverrides(cfg *Config) {
 	setInt("OMNISTORE_LOGIN_RATE_LIMIT_MAX_FAILURES_PER_USERNAME", &cfg.Security.LoginRateLimit.MaxFailuresPerUsername)
 	setStr("OMNISTORE_MASTER_KEY", &cfg.Security.MasterKey)
 	setStr("OMNISTORE_BOOTSTRAP_TOKEN", &cfg.Security.BootstrapToken)
+	setBool("OMNISTORE_SSO_ALLOW_PRIVATE_NETWORKS", &cfg.SSO.AllowPrivateNetworks)
 	setInt64("OMNISTORE_UPLOAD_MAX_FILE_SIZE_MB", &cfg.Upload.MaxFileSizeMB)
 	setStr("OMNISTORE_IMAGE_BED_ROOT_PATH", &cfg.ImageBed.RootPath)
 	setInt64("OMNISTORE_IMAGE_BED_USER_MAX_FILE_SIZE_MB", &cfg.ImageBed.UserMaxFileSizeMB)

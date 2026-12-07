@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,8 +13,15 @@ import (
 	"time"
 
 	coreosoidc "github.com/coreos/go-oidc/v3/oidc"
+	"github.com/omni-store/omnistore/internal/security"
 	"golang.org/x/oauth2"
 )
+
+// ClientOptions 控制 SSO 出站网络策略。
+type ClientOptions struct {
+	// AllowPrivateNetworks 放行私网与环回地址（用于自托管内网 IdP）；链路本地与云元数据始终禁止。
+	AllowPrivateNetworks bool
+}
 
 const (
 	protocolTimeout   = 15 * time.Second
@@ -59,18 +67,26 @@ func ClientFingerprint(p *Provider) string {
 	}, "|")
 }
 
-// NewClient 根据提供商协议构造运行期客户端。
+// NewClient 使用默认出站网络策略（拒绝私网/环回/链路本地）构造运行期客户端。
 func NewClient(ctx context.Context, p *Provider) (*Client, error) {
+	return NewClientWithOptions(ctx, p, ClientOptions{})
+}
+
+// NewClientWithOptions 根据提供商协议与网络策略构造运行期客户端。
+func NewClientWithOptions(ctx context.Context, p *Provider, opts ClientOptions) (*Client, error) {
 	if p == nil {
 		return nil, fmt.Errorf("提供商配置为空")
 	}
 	copyP := *p
 	copyP.Normalize()
-	httpClient := &http.Client{Timeout: protocolTimeout}
+	httpClient := security.NewSafeHTTPClient(protocolTimeout, opts.AllowPrivateNetworks)
 
 	switch copyP.Type {
 	case TypeOIDC:
 		issuer := copyP.Issuer
+		if err := ValidateHTTPURL(issuer); err != nil {
+			return nil, fmt.Errorf("Issuer %w", err)
+		}
 		discoveryCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
 		defer cancel()
 		discoveryCtx = coreosoidc.ClientContext(discoveryCtx, httpClient)
@@ -85,6 +101,12 @@ func NewClient(ctx context.Context, p *Provider) (*Client, error) {
 		if copyP.TokenURL != "" {
 			endpoint.TokenURL = copyP.TokenURL
 		}
+		if err := ValidateHTTPURL(endpoint.AuthURL); err != nil {
+			return nil, fmt.Errorf("发现文档授权端点%w", err)
+		}
+		if err := ValidateHTTPURL(endpoint.TokenURL); err != nil {
+			return nil, fmt.Errorf("发现文档令牌端点%w", err)
+		}
 		userInfoURL := copyP.UserInfoURL
 		if userInfoURL == "" {
 			var disc struct {
@@ -92,6 +114,11 @@ func NewClient(ctx context.Context, p *Provider) (*Client, error) {
 			}
 			if err := oidcProvider.Claims(&disc); err == nil {
 				userInfoURL = strings.TrimSpace(disc.UserInfoEndpoint)
+			}
+		}
+		if userInfoURL != "" {
+			if err := ValidateHTTPURL(userInfoURL); err != nil {
+				userInfoURL = ""
 			}
 		}
 		return &Client{
@@ -321,8 +348,14 @@ func extractClaimString(raw map[string]any, path string) string {
 	}
 }
 
-// Probe 对未保存或已保存的提供商配置执行连通性检查。
+// Probe 使用默认出站网络策略执行连通性检查。
 func Probe(ctx context.Context, p *Provider) ProbeResult {
+	return ProbeWithOptions(ctx, p, ClientOptions{})
+}
+
+// ProbeWithOptions 对未保存或已保存的提供商配置执行受 SSRF 防护约束的连通性检查。
+// 底层网络错误细节不直接回显给调用方，防止泄露内网拓扑与端口状态。
+func ProbeWithOptions(ctx context.Context, p *Provider, opts ClientOptions) ProbeResult {
 	if p == nil {
 		return ProbeResult{OK: false, Error: "提供商配置不能为空"}
 	}
@@ -335,10 +368,14 @@ func Probe(ctx context.Context, p *Provider) ProbeResult {
 		}
 		discoveryCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
 		defer cancel()
-		discoveryCtx = coreosoidc.ClientContext(discoveryCtx, &http.Client{Timeout: protocolTimeout})
+		httpClient := security.NewSafeHTTPClient(protocolTimeout, opts.AllowPrivateNetworks)
+		discoveryCtx = coreosoidc.ClientContext(discoveryCtx, httpClient)
 		oidcProvider, err := coreosoidc.NewProvider(discoveryCtx, copyP.Issuer)
 		if err != nil {
-			return ProbeResult{OK: false, Error: fmt.Sprintf("连接身份提供方失败: %v", err)}
+			if errors.Is(err, security.ErrSSRFBlocked) {
+				return ProbeResult{OK: false, Error: "目标地址不被允许访问（禁止访问内网或受限网络地址）"}
+			}
+			return ProbeResult{OK: false, Error: "无法连接身份提供方或发现文档无效，请检查端点地址与网络配置"}
 		}
 		endpoint := oidcProvider.Endpoint()
 		var disc struct {
@@ -363,12 +400,7 @@ func Probe(ctx context.Context, p *Provider) ProbeResult {
 		if err := ValidateHTTPURL(copyP.UserInfoURL); err != nil {
 			return ProbeResult{OK: false, Error: fmt.Sprintf("用户信息端点 %s", err.Error())}
 		}
-		client := &http.Client{
-			Timeout: 10 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client := security.NewSafeHTTPClient(10*time.Second, opts.AllowPrivateNetworks)
 		for _, target := range []struct {
 			label string
 			url   string
@@ -377,7 +409,10 @@ func Probe(ctx context.Context, p *Provider) ProbeResult {
 			{"用户信息端点", copyP.UserInfoURL},
 		} {
 			if err := probeEndpointReachable(ctx, client, target.url); err != nil {
-				return ProbeResult{OK: false, Error: fmt.Sprintf("%s不可达: %v", target.label, err)}
+				if errors.Is(err, security.ErrSSRFBlocked) {
+					return ProbeResult{OK: false, Error: "目标地址不被允许访问（禁止访问内网或受限网络地址）"}
+				}
+				return ProbeResult{OK: false, Error: fmt.Sprintf("%s不可达或返回异常响应，请检查端点地址与网络配置", target.label)}
 			}
 		}
 		return ProbeResult{

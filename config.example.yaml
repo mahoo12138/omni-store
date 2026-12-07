@@ -31,6 +31,11 @@ security:
   # 首次管理员初始化凭据只通过 OMNISTORE_BOOTSTRAP_TOKEN 提供，不写入 YAML。
   # 未提供时服务会随机生成，并在空数据库首次启动时写入日志。
 
+sso:
+  # 是否允许 SSO 发现/探测访问私网或环回地址（自托管内网 IdP 时按需开启）；
+  # 云元数据（169.254.169.254）与链路本地网段始终禁止访问。
+  allow_private_networks: false
+
 upload:
   max_file_size_mb: 1024
 

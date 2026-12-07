@@ -97,7 +97,7 @@ func startSSOFlow(t *testing.T, handler http.Handler, providerID, mode string, s
 func TestSSOMultiProviderCRUDAndTestEndpoint(t *testing.T) {
 	idp := newFakeIDP(t)
 	gh := newFakeOAuth2Provider(t)
-	server, _ := newAuthIntegrationServerWithConfig(t, nil)
+	server, _ := newAuthIntegrationServerWithConfig(t, allowLocalSSO)
 
 	setup := serveTestRequest(t, server.Handler, http.MethodPost, "/api/v1/setup/admin",
 		`{"username":"admin","display_name":"Admin","password":"admin-password","bootstrap_token":"integration-bootstrap-token"}`, nil, "")
@@ -207,7 +207,7 @@ func TestSSOMultiProviderCRUDAndTestEndpoint(t *testing.T) {
 func TestSSOOAuth2LoginMultiBindFilterAndLockoutProtection(t *testing.T) {
 	idp := newFakeIDP(t)
 	gh := newFakeOAuth2Provider(t)
-	server, s := newAuthIntegrationServerWithConfig(t, nil)
+	server, s := newAuthIntegrationServerWithConfig(t, allowLocalSSO)
 
 	setup := serveTestRequest(t, server.Handler, http.MethodPost, "/api/v1/setup/admin",
 		`{"username":"admin","display_name":"Admin","password":"admin-password","bootstrap_token":"integration-bootstrap-token"}`, nil, "")
