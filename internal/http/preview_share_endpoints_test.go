@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/omni-store/omnistore/internal/files"
+	"github.com/omni-store/omnistore/internal/security"
 )
 
 // 1.2.0 Preview & Sharing：inline 预览端点、分享目录流式 ZIP、
@@ -169,5 +172,51 @@ func TestBrandingEndpointsUpdateInstanceName(t *testing.T) {
 		`{"instance_name":""}`, fixture.adminCookie, fixture.adminCSRF)
 	if reset.Code != http.StatusOK || !strings.Contains(reset.Body.String(), `"instance_name":"OmniStore"`) {
 		t.Fatalf("reset branding status=%d body=%s", reset.Code, reset.Body.String())
+	}
+}
+
+func TestArchiveEndpointsEnforceRateAndSizeLimits(t *testing.T) {
+	fixture := newPrivateFileAPIFixture(t)
+	root := fixture.primary.RootPath
+	if err := os.MkdirAll(filepath.Join(root, "big"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "big", "data.bin"), []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	created := serveTestRequest(t, fixture.handler, http.MethodPost, "/api/v1/shares",
+		`{"source_key":"`+fixture.primary.Key+`","path":"/big"}`, fixture.cookie, fixture.csrf)
+	if created.Code != http.StatusOK {
+		t.Fatalf("create share status=%d body=%s", created.Code, created.Body.String())
+	}
+	var shareEnvelope struct {
+		Data struct {
+			Key string `json:"key"`
+		} `json:"data"`
+	}
+	decodeTestJSON(t, created, &shareEnvelope)
+	shareKey := shareEnvelope.Data.Key
+
+	// 1. 超过归档字节上限时，公开分享与私有批量接口均应在提交响应头前返回 413。
+	fixture.app.files.SetArchiveLimits(files.ArchiveLimits{MaxEntries: 100, MaxBytes: 5, MaxDepth: 10}, 2, 20*time.Millisecond)
+	pubOver := serveTestRequest(t, fixture.handler, http.MethodGet, "/share/"+shareKey+"/archive", "", nil, "")
+	assertErrorResponse(t, pubOver, http.StatusRequestEntityTooLarge, CodePayloadTooLarge)
+
+	privOver := serveTestRequest(t, fixture.handler, http.MethodPost, "/api/v1/sources/"+fixture.primary.Key+"/download/archive",
+		`{"paths":["/big"]}`, fixture.cookie, fixture.csrf)
+	assertErrorResponse(t, privOver, http.StatusRequestEntityTooLarge, CodePayloadTooLarge)
+
+	// 2. 放开体积后，公开分享接口应受 IP 级频率限制。
+	fixture.app.files.SetArchiveLimits(files.DefaultArchiveLimits(), 2, 20*time.Millisecond)
+	fixture.app.archiveIPLimiter = security.NewWindowLimiter(time.Minute, 1, 100)
+	first := serveTestRequest(t, fixture.handler, http.MethodGet, "/share/"+shareKey+"/archive", "", nil, "")
+	if first.Code != http.StatusOK {
+		t.Fatalf("first public archive status=%d body=%s", first.Code, first.Body.String())
+	}
+	second := serveTestRequest(t, fixture.handler, http.MethodGet, "/share/"+shareKey+"/archive", "", nil, "")
+	assertErrorResponse(t, second, http.StatusTooManyRequests, CodeRateLimited)
+	if second.Header().Get("Retry-After") == "" {
+		t.Fatal("rate-limited archive response missing Retry-After header")
 	}
 }

@@ -41,6 +41,10 @@ var (
 	ErrLocked = locks.ErrPersistentLocked
 	// ErrQuotaExceeded 写入会超过存储源硬配额。
 	ErrQuotaExceeded = errors.New("存储源可用空间不足")
+	// ErrArchiveLimitExceeded 归档文件数量、体积或嵌套深度超过系统上限。
+	ErrArchiveLimitExceeded = errors.New("打包内容超过大小、文件数量或目录深度限制")
+	// ErrArchiveBusy 当前全局并发打包任务已满。
+	ErrArchiveBusy = errors.New("当前打包任务过多，请稍后重试")
 )
 
 // 条目类型。
@@ -100,6 +104,10 @@ type Service struct {
 	probedCase      map[string]string // sourceKey -> probed rootPath
 	recentMu        sync.Mutex
 	recentCache     map[string]time.Time
+	archiveMu       sync.RWMutex
+	archiveLimits   ArchiveLimits
+	archiveSlot     chan struct{}
+	archiveWait     time.Duration
 }
 
 // SetLifecycle 注入实例级生命周期锁管理器（避免测试与多实例共享包级全局状态）。
@@ -189,7 +197,10 @@ func (s *Service) guardLifecycle(storageSources []*models.StorageSource, userID 
 func NewService(db *sql.DB, srcSvc *sources.Service, lockMgr *locks.Manager) *Service {
 	return &Service{
 		db: db, sources: srcSvc, locks: lockMgr, persistentLocks: locks.NewPersistentStore(db),
-		trashDir: filepath.Join(srcSvc.DataDir(), "trash"),
+		trashDir:      filepath.Join(srcSvc.DataDir(), "trash"),
+		archiveLimits: DefaultArchiveLimits(),
+		archiveSlot:   make(chan struct{}, defaultArchiveMaxConcurrent),
+		archiveWait:   defaultArchiveWaitTimeout,
 	}
 }
 

@@ -3,10 +3,12 @@ package files
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCreateArchivePreservesTreesAndFiltersHiddenContent(t *testing.T) {
@@ -135,5 +137,66 @@ func TestPrepareStreamArchiveWritesZipWithFilters(t *testing.T) {
 	}
 	if _, err := service.PrepareStreamArchive(source, "missing-dir"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing target error=%v, want ErrNotFound", err)
+	}
+}
+
+func TestArchiveEnforcesLimitsAndConcurrencySlots(t *testing.T) {
+	service, source, root := newQuotaTestService(t, 0)
+	for name, content := range map[string]string{
+		filepath.Join("deep", "a", "b", "c", "f.txt"): "1234567890",
+		filepath.Join("many", "1.txt"):                "aaa",
+		filepath.Join("many", "2.txt"):                "bbb",
+		filepath.Join("many", "3.txt"):                "ccc",
+	} {
+		abs := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. 超过最大条目数
+	service.SetArchiveLimits(ArchiveLimits{MaxEntries: 3, MaxBytes: 1 << 20, MaxDepth: 10}, 2, 20*time.Millisecond)
+	if _, err := service.PrepareBatchStreamArchive(context.Background(), source, []string{"many"}); !errors.Is(err, ErrArchiveLimitExceeded) {
+		t.Fatalf("entry limit error=%v, want ErrArchiveLimitExceeded", err)
+	}
+
+	// 2. 超过最大未压缩字节数
+	service.SetArchiveLimits(ArchiveLimits{MaxEntries: 100, MaxBytes: 5, MaxDepth: 10}, 2, 20*time.Millisecond)
+	if _, err := service.PrepareStreamArchive(source, "many"); !errors.Is(err, ErrArchiveLimitExceeded) {
+		t.Fatalf("bytes limit error=%v, want ErrArchiveLimitExceeded", err)
+	}
+
+	// 3. 超过最大嵌套深度
+	service.SetArchiveLimits(ArchiveLimits{MaxEntries: 100, MaxBytes: 1 << 20, MaxDepth: 2}, 2, 20*time.Millisecond)
+	if _, err := service.PrepareStreamArchive(source, "deep"); !errors.Is(err, ErrArchiveLimitExceeded) {
+		t.Fatalf("depth limit error=%v, want ErrArchiveLimitExceeded", err)
+	}
+
+	// 4. 全局并发槽位饱和与释放
+	service.SetArchiveLimits(DefaultArchiveLimits(), 1, 20*time.Millisecond)
+	first, err := service.PrepareBatchStreamArchive(context.Background(), source, []string{"many"})
+	if err != nil {
+		t.Fatalf("first plan failed: %v", err)
+	}
+	if _, err := service.PrepareStreamArchive(source, "many"); !errors.Is(err, ErrArchiveBusy) {
+		first.Release()
+		t.Fatalf("concurrent plan error=%v, want ErrArchiveBusy", err)
+	}
+	var buf bytes.Buffer
+	if err := first.Write(&buf); err != nil {
+		t.Fatalf("first write failed: %v", err)
+	}
+	// 释放后应可再次获取槽位，且不落盘任何临时包。
+	second, err := service.PrepareStreamArchive(source, "many")
+	if err != nil {
+		t.Fatalf("second plan after release failed: %v", err)
+	}
+	second.Release()
+	leftovers, _ := filepath.Glob(filepath.Join(service.sources.DataDir(), "tmp", "omnistore-download-*.zip"))
+	if len(leftovers) != 0 {
+		t.Fatalf("stream archive should not write temp zips, got %v", leftovers)
 	}
 }

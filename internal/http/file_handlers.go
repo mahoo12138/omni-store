@@ -6,7 +6,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -105,6 +104,10 @@ func writeFileError(w http.ResponseWriter, r *http.Request, err error) {
 		WriteError(w, r, CodeLocked, "资源已被 WebDAV 锁定", nil)
 	case errors.Is(err, files.ErrQuotaExceeded):
 		WriteError(w, r, CodeInsufficientStorage, err.Error(), nil)
+	case errors.Is(err, files.ErrArchiveLimitExceeded):
+		WriteError(w, r, CodePayloadTooLarge, err.Error(), nil)
+	case errors.Is(err, files.ErrArchiveBusy):
+		WriteError(w, r, CodeRateLimited, err.Error(), nil)
 	case errors.As(err, &maxBytesErr):
 		WriteError(w, r, CodePayloadTooLarge, "文件超过大小限制", nil)
 	default:
@@ -265,19 +268,22 @@ func (s *Server) handleDownloadArchive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	pkg, err := s.files.CreateArchive(src, req.Paths)
-	if err != nil {
-		writeFileError(w, r, err)
-		return
-	}
-	defer os.Remove(pkg.Path)
-	file, err := os.Open(pkg.Path)
-	if err != nil {
-		writeFileError(w, r, err)
-		return
-	}
-	defer file.Close()
 	user := CurrentUser(r.Context())
+	if allowed, retryAfter := s.archiveUserLimiter.Allow(fmt.Sprintf("user:%d", user.ID)); !allowed {
+		seconds := int((retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		WriteError(w, r, CodeRateLimited, "打包下载过于频繁，请稍后再试", nil)
+		return
+	}
+
+	plan, err := s.files.PrepareBatchStreamArchive(r.Context(), src, req.Paths)
+	if err != nil {
+		writeFileError(w, r, err)
+		return
+	}
 	recentPaths := make([]string, 0, len(req.Paths))
 	for _, relPath := range req.Paths {
 		entry, statErr := s.files.Stat(src, relPath)
@@ -292,11 +298,12 @@ func (s *Server) handleDownloadArchive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": sanitizeFilename(pkg.Filename)}))
-	w.Header().Set("Content-Length", strconv.FormatInt(pkg.Size, 10))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": sanitizeFilename(plan.Filename())}))
 	w.Header().Set("Cache-Control", "private, no-store")
 	s.fileAudit(r, "batch_download", src, strings.Join(req.Paths, ","), "", nil)
-	serveContentWithDeadline(w, r, pkg.Filename, time.Time{}, file)
+	if err := plan.Write(w); err != nil {
+		s.logger.Error("流式批量打包失败", "source", src.Key, "err", err)
+	}
 }
 
 // --- 写操作 ---

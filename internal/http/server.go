@@ -89,8 +89,10 @@ type Server struct {
 	s3Keys         *s3api.Credentials
 	s3Multipart    *s3api.MultipartStore
 	s3Handler      http.Handler
-	lifecycle      *lifecycle.Manager
-	bootstrapToken string
+	lifecycle          *lifecycle.Manager
+	bootstrapToken     string
+	archiveUserLimiter *security.WindowLimiter
+	archiveIPLimiter   *security.WindowLimiter
 }
 
 func (s *Server) lifecycleManager() *lifecycle.Manager {
@@ -199,8 +201,10 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 		ssoClients:     make(map[string]cachedSSOClient),
 		s3Keys:         deps.S3Keys,
 		s3Multipart:    deps.S3Multipart,
-		lifecycle:      deps.Lifecycle,
-		bootstrapToken: bootstrapToken,
+		lifecycle:          deps.Lifecycle,
+		bootstrapToken:     bootstrapToken,
+		archiveUserLimiter: security.NewWindowLimiter(10*time.Minute, 20, 4096),
+		archiveIPLimiter:   security.NewWindowLimiter(10*time.Minute, 10, 10000),
 	}
 	if count, err := s.users.Count(); err == nil && count == 0 {
 		logger.Warn("首次管理员初始化需要一次性凭据", "bootstrap_token", bootstrapToken)

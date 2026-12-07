@@ -153,9 +153,18 @@ func (s *Server) handlePublicShareArchive(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return
 	}
-	plan, err := s.files.PrepareStreamArchive(src, relPath)
+	if allowed, retryAfter := s.archiveIPLimiter.Allow(s.proxy.ClientIP(r)); !allowed {
+		seconds := int((retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		WriteError(w, r, CodeRateLimited, "分享打包下载过于频繁，请稍后再试", nil)
+		return
+	}
+	plan, err := s.files.PrepareStreamArchiveContext(r.Context(), src, relPath)
 	if err != nil {
-		if errors.Is(err, files.ErrLocked) {
+		if errors.Is(err, files.ErrLocked) || errors.Is(err, files.ErrArchiveLimitExceeded) || errors.Is(err, files.ErrArchiveBusy) {
 			writeFileError(w, r, err)
 			return
 		}
