@@ -437,3 +437,22 @@ func TestS3ListObjectsV2UsesCachedETagWithoutReadingDiskPayloads(t *testing.T) {
 		}
 	}
 }
+
+func TestS3AuthFailureRateLimit(t *testing.T) {
+	f := newS3Fixture(t)
+	f.handler.SetAuthFailureLimiter(security.NewWindowLimiter(time.Minute, 2, 100))
+
+	for i := range 2 {
+		req := httptest.NewRequest(http.MethodGet, "http://s3.test/", nil)
+		req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=BADKEY/20260804/us-east-1/s3/aws4_request,SignedHeaders=host,Signature="+strings.Repeat("0", 64))
+		resp := perform(f.handler, req)
+		if resp.Code != http.StatusForbidden {
+			t.Fatalf("bad auth attempt %d status=%d want 403", i+1, resp.Code)
+		}
+	}
+
+	blocked := perform(f.handler, f.signedRequest(t, http.MethodGet, "http://s3.test/", nil))
+	if blocked.Code != http.StatusTooManyRequests || blocked.Header().Get("Retry-After") == "" || !strings.Contains(blocked.Body.String(), "SlowDown") {
+		t.Fatalf("expected 429 SlowDown after auth failure flood, got status=%d headers=%v body=%s", blocked.Code, blocked.Header(), blocked.Body.String())
+	}
+}

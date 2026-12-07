@@ -259,19 +259,33 @@ func writePicGo(w http.ResponseWriter, status int, body any) {
 }
 
 func (s *Server) handlePicGoUpload(w http.ResponseWriter, r *http.Request) {
+	ip := s.proxy.ClientIP(r)
+	if allowed, retryAfter := s.picgoAuthLimiter.Check(ip); !allowed {
+		seconds := int((retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writePicGo(w, http.StatusTooManyRequests, map[string]any{"success": false, "message": "认证失败过于频繁，请稍后再试"})
+		return
+	}
+
 	// Bearer {image_bed_token}，只能用于图床上传（README §8.7）。
 	authz := r.Header.Get("Authorization")
 	const prefix = "Bearer "
 	if len(authz) <= len(prefix) || authz[:len(prefix)] != prefix {
+		s.picgoAuthLimiter.Record(ip)
 		writePicGo(w, http.StatusUnauthorized, map[string]any{"success": false, "message": "缺少 Bearer Token"})
 		return
 	}
 	// PicGo Token 不携带用户名，按哈希直查。
 	user, err := s.tokens.VerifyByToken(auth.TokenTypeImageBed, authz[len(prefix):])
 	if err != nil {
+		s.picgoAuthLimiter.Record(ip)
 		writePicGo(w, http.StatusUnauthorized, map[string]any{"success": false, "message": "Token 无效"})
 		return
 	}
+	s.picgoAuthLimiter.Reset(ip)
 
 	defer func() {
 		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})

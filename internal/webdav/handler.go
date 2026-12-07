@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,14 +28,15 @@ import (
 
 // Handler 是 /dav 入口。
 type Handler struct {
-	tokens      *auth.Tokens
-	sources     *sources.Service
-	files       *files.Service
-	audit       *audit.Logger
-	proxy       *security.ProxyResolver
-	logger      *slog.Logger
-	persistent  *locks.PersistentStore
-	maxFileSize int64 // 字节，PUT 受 upload.max_file_size_mb 限制（README §14.1）
+	tokens             *auth.Tokens
+	sources            *sources.Service
+	files              *files.Service
+	audit              *audit.Logger
+	proxy              *security.ProxyResolver
+	logger             *slog.Logger
+	persistent         *locks.PersistentStore
+	maxFileSize        int64 // 字节，PUT 受 upload.max_file_size_mb 限制（README §14.1）
+	authFailureLimiter *security.WindowLimiter
 }
 
 // New 创建 WebDAV Handler。
@@ -43,25 +45,48 @@ func New(tokens *auth.Tokens, srcSvc *sources.Service, fileSvc *files.Service,
 	return &Handler{
 		tokens: tokens, sources: srcSvc, files: fileSvc,
 		audit: auditLogger, proxy: proxy, logger: logger,
-		persistent:  fileSvc.PersistentLocks(),
-		maxFileSize: maxFileSizeMB * 1024 * 1024,
+		persistent:         fileSvc.PersistentLocks(),
+		maxFileSize:        maxFileSizeMB * 1024 * 1024,
+		authFailureLimiter: security.NewWindowLimiter(15*time.Minute, 30, 10000),
 	}
 }
 
+// SetAuthFailureLimiter 覆盖认证失败限流器（供测试或自定义策略注入）。
+func (h *Handler) SetAuthFailureLimiter(limiter *security.WindowLimiter) {
+	h.authFailureLimiter = limiter
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ip := h.proxy.ClientIP(r)
+	if allowed, retryAfter := h.authFailureLimiter.Check(ip); !allowed {
+		seconds := int((retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
+		return
+	}
+
 	// Basic Auth：username + WebDAV Token（README §16.1）。
 	username, token, ok := r.BasicAuth()
 	if !ok {
+		// 仅当客户端显式携带了畸形 Authorization 头时记为失败；无头的初始质询不扣配额。
+		if r.Header.Get("Authorization") != "" {
+			h.authFailureLimiter.Record(ip)
+		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="OmniStore WebDAV"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	user, err := h.tokens.Verify(username, auth.TokenTypeWebDAV, token)
 	if err != nil {
+		h.authFailureLimiter.Record(ip)
 		w.Header().Set("WWW-Authenticate", `Basic realm="OmniStore WebDAV"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	h.authFailureLimiter.Reset(ip)
 
 	// 解析 /dav 之后的路径：/dav/{source_key}/inner...
 	rest := strings.TrimPrefix(r.URL.Path, "/dav")

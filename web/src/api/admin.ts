@@ -576,6 +576,9 @@ export interface OverviewSystem {
   s3_enabled: boolean
   s3_status: string
   webdav_status: string
+  version?: string
+  commit?: string
+  build_time?: string
 }
 export interface AdminOverview {
   anonymous_image_bed_on: boolean

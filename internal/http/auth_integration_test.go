@@ -11,10 +11,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/omni-store/omnistore/internal/config"
 	"github.com/omni-store/omnistore/internal/db"
 	"github.com/omni-store/omnistore/internal/models"
+	"github.com/omni-store/omnistore/internal/security"
 )
 
 func TestAuthenticationCSRFAndAdminAuthorizationFlow(t *testing.T) {
@@ -23,6 +25,9 @@ func TestAuthenticationCSRFAndAdminAuthorizationFlow(t *testing.T) {
 	health := serveTestRequest(t, server.Handler, http.MethodGet, "/api/v1/health", "", nil, "")
 	if health.Code != http.StatusOK || !regexp.MustCompile(`^req_[0-9a-f]{16}$`).MatchString(health.Header().Get("X-Request-Id")) {
 		t.Fatalf("health status=%d headers=%v body=%s", health.Code, health.Header(), health.Body.String())
+	}
+	if strings.Contains(health.Body.String(), `"version"`) || strings.Contains(health.Body.String(), `"commit"`) || strings.Contains(health.Body.String(), `"build_time"`) {
+		t.Fatalf("unauthenticated /health leaked build details: %s", health.Body.String())
 	}
 	assertResponseRequestID(t, health)
 
@@ -189,6 +194,25 @@ VALUES ('OSAKRECOVERY', X'01', X'02', ?, 'Recovery', CURRENT_TIMESTAMP)`, member
 	logout := serveTestRequest(t, server.Handler, http.MethodPost, "/api/v1/auth/logout", "", adminCookie, adminCSRF)
 	if logout.Code != http.StatusOK {
 		t.Fatalf("logout status=%d body=%s", logout.Code, logout.Body.String())
+	}
+	// PicGo 接口认证失败速率限制：连续无效 Token 触发 429 + Retry-After。
+	internalServer.picgoAuthLimiter = security.NewWindowLimiter(time.Minute, 2, 100)
+	for i := range 2 {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/image-bed/upload", nil)
+		req.Header.Set("Authorization", "Bearer invalid-picgo-token")
+		rec := httptest.NewRecorder()
+		server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("picgo invalid token attempt %d status=%d want 401", i+1, rec.Code)
+		}
+	}
+	picgoBlocked := httptest.NewRequest(http.MethodPost, "/api/v1/image-bed/upload", nil)
+	picgoBlocked.Header.Set("Authorization", "Bearer invalid-picgo-token")
+	picgoBlockedRec := httptest.NewRecorder()
+	server.Handler.ServeHTTP(picgoBlockedRec, picgoBlocked)
+	if picgoBlockedRec.Code != http.StatusTooManyRequests || picgoBlockedRec.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected PicGo 429 with Retry-After, got status=%d headers=%v body=%s",
+			picgoBlockedRec.Code, picgoBlockedRec.Header(), picgoBlockedRec.Body.String())
 	}
 	afterLogout := serveTestRequest(t, server.Handler, http.MethodGet, "/api/v1/auth/status", "", adminCookie, "")
 	if afterLogout.Code != http.StatusOK || !strings.Contains(afterLogout.Body.String(), `"authenticated":false`) {

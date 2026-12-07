@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/omni-store/omnistore/internal/audit"
 	"github.com/omni-store/omnistore/internal/auth"
@@ -383,5 +384,38 @@ func assertNoInjectedXMLElement(t *testing.T, payload, forbiddenLocal string) {
 		if start, ok := tok.(xml.StartElement); ok && strings.EqualFold(start.Name.Local, forbiddenLocal) {
 			t.Fatalf("injected XML element <%s> parsed in output: %s", start.Name.Local, payload)
 		}
+	}
+}
+
+func TestWebDAVAuthFailureRateLimit(t *testing.T) {
+	env := newWebDAVTestEnv(t)
+	env.handler.SetAuthFailureLimiter(security.NewWindowLimiter(time.Minute, 2, 100))
+
+	// 无 Authorization 头的初始质询不应消耗失败配额。
+	for range 3 {
+		req := httptest.NewRequest("OPTIONS", "/dav", nil)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("challenge status=%d want 401", rec.Code)
+		}
+	}
+
+	// 连续 2 次错误凭据触发第 3 次 429 拦截。
+	for i := range 2 {
+		req := httptest.NewRequest("OPTIONS", "/dav", nil)
+		req.SetBasicAuth(env.username, "wrong-token")
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status=%d want 401", i+1, rec.Code)
+		}
+	}
+	blockedReq := httptest.NewRequest("OPTIONS", "/dav", nil)
+	blockedReq.SetBasicAuth(env.username, env.token)
+	blockedRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(blockedRec, blockedReq)
+	if blockedRec.Code != http.StatusTooManyRequests || blockedRec.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got status=%d headers=%v", blockedRec.Code, blockedRec.Header())
 	}
 }

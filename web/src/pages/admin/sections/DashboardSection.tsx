@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Table, TableBody, TableCell, TableHeader, TableHeaderCell, TableRow, mergeClasses } from '@fluentui/react-components'
-import { apiFetch, ApiRequestError } from '../../../api/client'
+import { ApiRequestError } from '../../../api/client'
 import { adminReconcileSource, runIntegrityCheck, runOperationsCleanup, type CleanupResult, type IntegrityReport, fetchAdminOverview } from '../../../api/admin'
 import { Badge } from '../../../components/ui/Badge'
 import { Button } from '../../../components/ui/Button'
@@ -74,8 +74,6 @@ export function DashboardSection() {
   const overview = useQuery({
     queryKey: ['admin-overview'], queryFn: fetchAdminOverview, refetchInterval: 30_000, retry: false,
   })
-  // 构建元信息（commit / build 时间）只在 /health 上有，与侧栏共用同一份缓存。
-  const health = useQuery({ queryKey: ['health'], queryFn: () => apiFetch<{ commit?: string; build_time?: string }>('/api/v1/health') })
   const queryClient = useQueryClient()
   // 两个运维操作的结果只在弹窗里读一次，不再常驻页面：报告是「这次动作的产出」，
   // 留在指标网格下面会变成第二块状态面板，还会把上一次的数字当成当前状态。
@@ -209,11 +207,11 @@ export function DashboardSection() {
         <div className={css.metricMeta}>
           <span className={css.metaItem}>
             <span className={css.metaLabel}>Commit</span>
-            <span className={css.metaValue}>{health.data?.commit || 'unknown'}</span>
+            <span className={css.metaValue}>{sys.commit || 'unknown'}</span>
           </span>
           <span className={css.metaItem}>
             <span className={css.metaLabel}>构建</span>
-            <span className={css.metaValue}>{health.data?.build_time || 'unknown'}</span>
+            <span className={css.metaValue}>{sys.build_time || 'unknown'}</span>
           </span>
         </div>
         {err ? <Banner intent="error">{err}</Banner> : null}

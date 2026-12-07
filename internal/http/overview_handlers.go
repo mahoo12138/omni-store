@@ -9,13 +9,16 @@ import (
 	"github.com/omni-store/omnistore/internal/operations"
 )
 
-// overviewSystem 是健康快照之外的连接配置。
+// overviewSystem 是健康快照之外的连接配置与构建明细（仅管理员接口可见）。
 type overviewSystem struct {
 	HTTPAddr     string `json:"http_addr"`
 	PublicURL    string `json:"public_url"`
 	S3Enabled    bool   `json:"s3_enabled"`
 	S3Status     string `json:"s3_status"`
 	WebdavStatus string `json:"webdav_status"`
+	Version      string `json:"version"`
+	Commit       string `json:"commit"`
+	BuildTime    string `json:"build_time"`
 }
 
 type overviewResponse struct {
@@ -39,6 +42,9 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			S3Enabled:    s.cfg.Server.S3Enabled,
 			S3Status:     ternary(s.cfg.Server.S3Enabled, "已启用", "未启用"),
 			WebdavStatus: "已启用",
+			Version:      buildinfo.Version,
+			Commit:       buildinfo.Commit,
+			BuildTime:    buildinfo.BuildTime,
 		},
 	}
 	if anon, err := s.imagebed.GetAnonymousSettings(); err == nil {

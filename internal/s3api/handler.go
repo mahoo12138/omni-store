@@ -36,15 +36,16 @@ const (
 )
 
 type Handler struct {
-	credentials *Credentials
-	verifier    *signatureVerifier
-	sources     *sources.Service
-	files       *files.Service
-	audit       *audit.Logger
-	proxy       *security.ProxyResolver
-	logger      *slog.Logger
-	maxUpload   int64
-	multipart   *MultipartStore
+	credentials        *Credentials
+	verifier           *signatureVerifier
+	sources            *sources.Service
+	files              *files.Service
+	audit              *audit.Logger
+	proxy              *security.ProxyResolver
+	logger             *slog.Logger
+	maxUpload          int64
+	multipart          *MultipartStore
+	authFailureLimiter *security.WindowLimiter
 }
 
 func NewHandler(credentials *Credentials, sources *sources.Service, files *files.Service,
@@ -54,8 +55,15 @@ func NewHandler(credentials *Credentials, sources *sources.Service, files *files
 		credentials: credentials,
 		verifier:    newSignatureVerifier(credentials),
 		sources:     sources, files: files, audit: auditLogger, proxy: proxy, logger: logger,
-		maxUpload: maxFileSizeMB * 1024 * 1024, multipart: multipart,
+		maxUpload:          maxFileSizeMB * 1024 * 1024,
+		multipart:          multipart,
+		authFailureLimiter: security.NewWindowLimiter(15*time.Minute, 30, 10000),
 	}
+}
+
+// SetAuthFailureLimiter 覆盖认证失败限流器（供测试或自定义策略注入）。
+func (h *Handler) SetAuthFailureLimiter(limiter *security.WindowLimiter) {
+	h.authFailureLimiter = limiter
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -63,11 +71,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := requestID(r)
 	r.Header.Set("X-Request-ID", id)
 	w.Header().Set("x-amz-request-id", id)
+
+	ip := h.proxy.ClientIP(r)
+	if allowed, retryAfter := h.authFailureLimiter.Check(ip); !allowed {
+		seconds := int((retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		h.writeError(w, r, http.StatusTooManyRequests, "SlowDown", "认证失败过于频繁，请稍后再试", "")
+		return
+	}
+
 	authenticated, err := h.verifier.verify(r)
 	if err != nil {
+		h.authFailureLimiter.Record(ip)
 		h.writeAuthError(w, r, err)
 		return
 	}
+	h.authFailureLimiter.Reset(ip)
 
 	bucket, key := splitPath(r.URL.Path)
 	if bucket == "" {

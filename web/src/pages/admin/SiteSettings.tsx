@@ -5,6 +5,7 @@ import {
   adminExportSystemConfig, adminGetAnonymousSettings, adminGetBranding,
   adminGetImageBedRetention, adminListCapabilities, adminListSources,
   adminSetAnonymousSettings, adminSetBranding, adminSetImageBedRetention, adminUpdateCapability,
+  fetchAdminOverview,
   type AdminSource, type CapabilityBinding, type SiteCapability,
 } from '../../api/admin'
 import { apiFetch, ApiRequestError } from '../../api/client'
@@ -329,8 +330,9 @@ function SiteServiceDialog({ binding, service, sources, onClose, onSaved }: {
 
 function SiteRuntimeSection() {
   const site = useSiteStyles()
-  const health = useQuery({ queryKey: ['health'], queryFn: () => apiFetch<{ version: string }>('/api/v1/health') })
+  const overview = useQuery({ queryKey: ['admin-overview'], queryFn: fetchAdminOverview, retry: false })
   const system = useQuery({ queryKey: ['system-status'], queryFn: fetchSystemStatus, retry: false })
+  const version = overview.data?.system.version || overview.data?.operations.version || system.data?.version
   return (
     <SectionCard
       icon={<IconInfo size={18} />}
@@ -339,7 +341,7 @@ function SiteRuntimeSection() {
       titleAs="h3"
     >
       <dl className={site.facts}>
-        <div><dt>运行版本</dt><dd>{health.data?.version ?? '—'}</dd></div>
+        <div><dt>运行版本</dt><dd>{version ?? '—'}</dd></div>
         <div><dt>对外地址</dt><dd>{system.data?.public_url || '—'}</dd></div>
       </dl>
       {system.isError ? <Banner intent="error" action={<Button variant="ghost" onClick={() => void system.refetch()}>重试</Button>}>运行信息读取失败：{system.error.message}</Banner> : null}

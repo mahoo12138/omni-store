@@ -94,6 +94,7 @@ type Server struct {
 	bootstrapToken     string
 	archiveUserLimiter *security.WindowLimiter
 	archiveIPLimiter   *security.WindowLimiter
+	picgoAuthLimiter   *security.WindowLimiter
 }
 
 func (s *Server) lifecycleManager() *lifecycle.Manager {
@@ -220,6 +221,7 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 		bootstrapToken:     bootstrapToken,
 		archiveUserLimiter: security.NewWindowLimiter(10*time.Minute, 20, 4096),
 		archiveIPLimiter:   security.NewWindowLimiter(10*time.Minute, 10, 10000),
+		picgoAuthLimiter:   security.NewWindowLimiter(15*time.Minute, 30, 10000),
 	}
 	if count, err := s.users.Count(); err == nil && count == 0 {
 		logger.Warn("首次管理员初始化需要一次性凭据", "bootstrap_token", bootstrapToken)
@@ -506,11 +508,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, CodeInternalError, "数据库不可用", nil)
 		return
 	}
+	// 健康检查免鉴权，仅返回存活状态；版本、commit 与构建时间仅在管理员接口暴露。
 	WriteData(w, r, map[string]any{
-		"status":     "ok",
-		"version":    buildinfo.Version,
-		"commit":     buildinfo.Commit,
-		"build_time": buildinfo.BuildTime,
+		"status": "ok",
 	})
 }
 
