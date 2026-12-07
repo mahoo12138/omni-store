@@ -83,9 +83,10 @@ type Server struct {
 	audit          *audit.Logger
 	proxy          *security.ProxyResolver
 	oidcSettings   *oidc.Settings
-	ssoStore       *sso.Store
-	ssoMu          sync.Mutex
-	ssoClients     map[string]cachedSSOClient
+	ssoStore           *sso.Store
+	ssoMu              sync.Mutex
+	ssoClients         map[string]cachedSSOClient
+	ssoFlowKey         []byte
 	s3Keys         *s3api.Credentials
 	s3Multipart    *s3api.MultipartStore
 	s3Handler      http.Handler
@@ -186,6 +187,10 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 			logger.Warn("迁移历史 SSO 配置失败", "err", err)
 		}
 	}
+	ssoFlowKey, err := secretBox.DeriveSubkey("sso-flow-cookie")
+	if err != nil {
+		ssoFlowKey = randomKey32()
+	}
 	s := &Server{
 		cfg:            cfg,
 		db:             deps.DB,
@@ -208,6 +213,7 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 		oidcSettings:   oidcSettings,
 		ssoStore:       ssoStore,
 		ssoClients:     make(map[string]cachedSSOClient),
+		ssoFlowKey:     ssoFlowKey,
 		s3Keys:         deps.S3Keys,
 		s3Multipart:    deps.S3Multipart,
 		lifecycle:          deps.Lifecycle,

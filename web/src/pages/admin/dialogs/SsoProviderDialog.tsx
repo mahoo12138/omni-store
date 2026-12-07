@@ -636,8 +636,13 @@ export function SsoProviderDialog({
                     onChange={(_, data) => updateField('autoLinkUsername', !!data.checked)}
                   />
                   <p className={css.toggleHint}>
-                    仅对普通账号生效，不会自动绑定管理员账号。
+                    默认关闭；仅对普通账号生效，不会自动绑定管理员账号。
                   </p>
+                  {draft.autoLinkUsername ? (
+                    <Banner intent="warning">
+                      安全提醒：若对接允许开放注册的外部身份提供方（如 GitHub、Google 等），外部同名账号可能接管尚未绑定该提供商的本地普通账号，请仅在受控企业内部 IdP 场景下启用。
+                    </Banner>
+                  ) : null}
                 </div>
                 <div className={css.toggleBlock}>
                   <Checkbox

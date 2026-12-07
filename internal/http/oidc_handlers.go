@@ -2,7 +2,12 @@ package httpserver
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -15,6 +20,7 @@ import (
 	"github.com/omni-store/omnistore/internal/oidc"
 	"github.com/omni-store/omnistore/internal/sso"
 	"github.com/omni-store/omnistore/internal/users"
+	"golang.org/x/oauth2"
 )
 
 // 登录页 / 个人资料页 sso_error 参数：错误明细不入 URL，前端按码展示中文提示。
@@ -45,10 +51,18 @@ const (
 )
 
 type oidcFlow struct {
-	ProviderID string
-	State      string
-	Nonce      string
-	Mode       string // login | bind
+	ProviderID   string `json:"p,omitempty"`
+	State        string `json:"s"`
+	Nonce        string `json:"n"`
+	CodeVerifier string `json:"v"`
+	Mode         string `json:"m"` // login | bind
+	ExpiresAt    int64  `json:"e"`
+}
+
+func randomKey32() []byte {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	return key
 }
 
 type cachedSSOClient struct {
@@ -164,9 +178,17 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 
 	state := auth.NewRandomToken("", 16)
 	nonce := auth.NewRandomToken("", 16)
-	s.setSSOFlowCookie(w, oidcFlow{ProviderID: p.ID, State: state, Nonce: nonce, Mode: mode})
+	codeVerifier := oauth2.GenerateVerifier()
+	s.setSSOFlowCookie(w, oidcFlow{
+		ProviderID:   p.ID,
+		State:        state,
+		Nonce:        nonce,
+		CodeVerifier: codeVerifier,
+		Mode:         mode,
+		ExpiresAt:    time.Now().UTC().Add(oidcFlowTTL).Unix(),
+	})
 	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, client.AuthURL(sso.RedirectURI(s.cfg.Server.PublicURL, p.ID), state, nonce), http.StatusFound)
+	http.Redirect(w, r, client.AuthURL(sso.RedirectURI(s.cfg.Server.PublicURL, p.ID), state, nonce, codeVerifier), http.StatusFound)
 }
 
 func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
@@ -192,7 +214,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		s.ssoRedirectError(w, r, flow.Mode, false, oidcErrDisabled)
 		return
 	}
-	s.completeSSOCallback(w, r, p, sso.RedirectURI(s.cfg.Server.PublicURL, p.ID), flow.Nonce, flow.Mode, false)
+	s.completeSSOCallback(w, r, p, sso.RedirectURI(s.cfg.Server.PublicURL, p.ID), flow.Nonce, flow.CodeVerifier, flow.Mode, false)
 }
 
 // --- 2.1.0 兼容发起与回调（/api/v1/auth/oidc/login & callback） ---
@@ -233,9 +255,17 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 
 	state := auth.NewRandomToken("", 16)
 	nonce := auth.NewRandomToken("", 16)
-	s.setOIDCFlowCookie(w, oidcFlow{ProviderID: p.ID, State: state, Nonce: nonce, Mode: mode})
+	codeVerifier := oauth2.GenerateVerifier()
+	s.setOIDCFlowCookie(w, oidcFlow{
+		ProviderID:   p.ID,
+		State:        state,
+		Nonce:        nonce,
+		CodeVerifier: codeVerifier,
+		Mode:         mode,
+		ExpiresAt:    time.Now().UTC().Add(oidcFlowTTL).Unix(),
+	})
 	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, client.AuthURL(oidc.RedirectURI(s.cfg.Server.PublicURL), state, nonce), http.StatusFound)
+	http.Redirect(w, r, client.AuthURL(oidc.RedirectURI(s.cfg.Server.PublicURL), state, nonce, codeVerifier), http.StatusFound)
 }
 
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
@@ -260,12 +290,12 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		s.oidcRedirectError(w, r, oidcErrDisabled)
 		return
 	}
-	s.completeSSOCallback(w, r, p, oidc.RedirectURI(s.cfg.Server.PublicURL), flow.Nonce, flow.Mode, true)
+	s.completeSSOCallback(w, r, p, oidc.RedirectURI(s.cfg.Server.PublicURL), flow.Nonce, flow.CodeVerifier, flow.Mode, true)
 }
 
 // completeSSOCallback 是 OIDC 与 OAuth2 回调的统一核心管线：
-// 限流 → 授权码交换 → 标识符正则过滤 → 绑定或登录解析 → 建立会话 / 跳转。
-func (s *Server) completeSSOCallback(w http.ResponseWriter, r *http.Request, p *sso.Provider, redirectURI, expectedNonce, mode string, legacyRedirect bool) {
+// 限流 → 授权码交换（含 PKCE code_verifier） → 标识符正则过滤 → 绑定或登录解析 → 建立会话 / 跳转。
+func (s *Server) completeSSOCallback(w http.ResponseWriter, r *http.Request, p *sso.Provider, redirectURI, expectedNonce, codeVerifier, mode string, legacyRedirect bool) {
 	ip := s.proxy.ClientIP(r)
 	ua := r.UserAgent()
 
@@ -289,7 +319,7 @@ func (s *Server) completeSSOCallback(w http.ResponseWriter, r *http.Request, p *
 		return
 	}
 
-	claims, err := client.Exchange(r.Context(), r.URL.Query().Get("code"), redirectURI, expectedNonce)
+	claims, err := client.Exchange(r.Context(), r.URL.Query().Get("code"), redirectURI, expectedNonce, codeVerifier)
 	if err != nil {
 		finished = true
 		s.oidcAuditFailure(nil, "oidc_login_failed", ip, ua, oidcErrExchangeFailed)
@@ -953,10 +983,87 @@ func (s *Server) handleAdminUnbindSSOIdentity(w http.ResponseWriter, r *http.Req
 
 // --- 内部辅助 ---
 
+func (s *Server) flowCookieKey() []byte {
+	s.ssoMu.Lock()
+	defer s.ssoMu.Unlock()
+	if len(s.ssoFlowKey) != 32 {
+		s.ssoFlowKey = randomKey32()
+	}
+	return s.ssoFlowKey
+}
+
+// sealFlowCookie 使用服务端派生密钥对 flow 载荷执行 AES-256-GCM 认证加密（以 cookie 名作为 AAD），
+// 同时保护 PKCE code_verifier 机密性与 state/nonce/mode/provider_id/expires_at 完整性。
+func (s *Server) sealFlowCookie(cookieName string, flow oidcFlow) (string, error) {
+	block, err := aes.NewCipher(s.flowCookieKey())
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(flow)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	ct := gcm.Seal(nil, nonce, payload, []byte("omnistore-flow:"+cookieName))
+	return base64.RawURLEncoding.EncodeToString(nonce) + "." + base64.RawURLEncoding.EncodeToString(ct), nil
+}
+
+func (s *Server) openFlowCookie(cookieName, raw string) (oidcFlow, bool) {
+	noncePart, ctPart, ok := strings.Cut(raw, ".")
+	if !ok || noncePart == "" || ctPart == "" {
+		return oidcFlow{}, false
+	}
+	nonce, err := base64.RawURLEncoding.DecodeString(noncePart)
+	if err != nil {
+		return oidcFlow{}, false
+	}
+	ct, err := base64.RawURLEncoding.DecodeString(ctPart)
+	if err != nil {
+		return oidcFlow{}, false
+	}
+	block, err := aes.NewCipher(s.flowCookieKey())
+	if err != nil {
+		return oidcFlow{}, false
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil || len(nonce) != gcm.NonceSize() {
+		return oidcFlow{}, false
+	}
+	plain, err := gcm.Open(nil, nonce, ct, []byte("omnistore-flow:"+cookieName))
+	if err != nil {
+		return oidcFlow{}, false
+	}
+	var flow oidcFlow
+	if err := json.Unmarshal(plain, &flow); err != nil {
+		return oidcFlow{}, false
+	}
+	if flow.State == "" || flow.Nonce == "" || flow.CodeVerifier == "" {
+		return oidcFlow{}, false
+	}
+	if flow.Mode != "login" && flow.Mode != "bind" {
+		return oidcFlow{}, false
+	}
+	if flow.ExpiresAt <= 0 || time.Now().UTC().Unix() > flow.ExpiresAt {
+		return oidcFlow{}, false
+	}
+	return flow, true
+}
+
 func (s *Server) setSSOFlowCookie(w http.ResponseWriter, flow oidcFlow) {
+	sealed, err := s.sealFlowCookie(ssoFlowCookie, flow)
+	if err != nil {
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     ssoFlowCookie,
-		Value:    flow.ProviderID + "." + flow.State + "." + flow.Nonce + "." + flow.Mode,
+		Value:    sealed,
 		Path:     "/api/v1/auth/sso",
 		MaxAge:   int(oidcFlowTTL.Seconds()),
 		HttpOnly: true,
@@ -970,15 +1077,11 @@ func (s *Server) ssoFlowFrom(r *http.Request) (oidcFlow, bool) {
 	if err != nil {
 		return oidcFlow{}, false
 	}
-	parts := strings.Split(cookie.Value, ".")
-	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+	flow, ok := s.openFlowCookie(ssoFlowCookie, cookie.Value)
+	if !ok || flow.ProviderID == "" {
 		return oidcFlow{}, false
 	}
-	mode := parts[3]
-	if mode != "login" && mode != "bind" {
-		return oidcFlow{}, false
-	}
-	return oidcFlow{ProviderID: parts[0], State: parts[1], Nonce: parts[2], Mode: mode}, true
+	return flow, true
 }
 
 func (s *Server) clearSSOFlowCookie(w http.ResponseWriter) {
@@ -990,9 +1093,13 @@ func (s *Server) clearSSOFlowCookie(w http.ResponseWriter) {
 }
 
 func (s *Server) setOIDCFlowCookie(w http.ResponseWriter, flow oidcFlow) {
+	sealed, err := s.sealFlowCookie(oidcFlowCookie, flow)
+	if err != nil {
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     oidcFlowCookie,
-		Value:    flow.State + "." + flow.Nonce + "." + flow.Mode,
+		Value:    sealed,
 		Path:     "/api/v1/auth/oidc",
 		MaxAge:   int(oidcFlowTTL.Seconds()),
 		HttpOnly: true,
@@ -1006,15 +1113,7 @@ func (s *Server) oidcFlowFrom(r *http.Request) (oidcFlow, bool) {
 	if err != nil {
 		return oidcFlow{}, false
 	}
-	parts := strings.Split(cookie.Value, ".")
-	if len(parts) != 3 || parts[0] == "" || parts[1] == "" {
-		return oidcFlow{}, false
-	}
-	mode := parts[2]
-	if mode != "login" && mode != "bind" {
-		return oidcFlow{}, false
-	}
-	return oidcFlow{State: parts[0], Nonce: parts[1], Mode: mode}, true
+	return s.openFlowCookie(oidcFlowCookie, cookie.Value)
 }
 
 func (s *Server) clearOIDCFlowCookie(w http.ResponseWriter) {

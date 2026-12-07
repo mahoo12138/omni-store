@@ -77,7 +77,7 @@ func (f *fakeIDP) handleJWKS(w http.ResponseWriter, _ *http.Request) {
 
 func (f *fakeIDP) handleToken(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
-	if r.Form.Get("code") != "test-code" {
+	if r.Form.Get("code") != "test-code" || r.Form.Get("code_verifier") == "" {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
@@ -383,12 +383,31 @@ func TestOIDCFlowValidation(t *testing.T) {
 
 	// 令牌缺少标准 preferred_username 声明：JIT 显式失败，不做猜测回退。
 	location4, flowCookie4 := startOIDCLogin(t, server.Handler, "", nil)
+	// 验证授权跳转携带 PKCE S256 参数。
+	if location4.Query().Get("code_challenge_method") != "S256" || location4.Query().Get("code_challenge") == "" {
+		t.Fatalf("OIDC login redirect missing PKCE S256: %s", location4.String())
+	}
 	idp.setBareClaims(location4.Query().Get("nonce"), "sub-bare", "bare@example.com")
 	rec4 := followOIDCCallback(t, server.Handler, location4, flowCookie4)
 	assertOIDCRedirectError(t, rec4, oidcErrUsernameMissing)
 	if count, err := s.users.Count(); err != nil || count != 0 {
 		t.Fatalf("no user should be created: %d %v", count, err)
 	}
+
+	// 伪造或篡改的明文 flow cookie 必须被服务端签名校验拒绝。
+	forgedCookie := &http.Cookie{Name: oidcFlowCookie, Value: "forged-state.forged-nonce.login"}
+	forgedRec := serveTestRequestWithCookies(t, server.Handler, http.MethodGet,
+		"/api/v1/auth/oidc/callback?code=test-code&state=forged-state", "", forgedCookie)
+	assertOIDCRedirectError(t, forgedRec, oidcErrStateMismatch)
+
+	// HTTP Issuer 也必须严格校验 ID Token 的 iss 声明，不再跳过 iss 比对。
+	locationIss, flowCookieIss := startOIDCLogin(t, server.Handler, "", nil)
+	idp.setClaims(locationIss.Query().Get("nonce"), "sub-wrong-iss", "wrongiss", "Wrong", "w@example.com")
+	idp.mu.Lock()
+	idp.claims["iss"] = "http://evil-issuer.invalid"
+	idp.mu.Unlock()
+	recIss := followOIDCCallback(t, server.Handler, locationIss, flowCookieIss)
+	assertOIDCRedirectError(t, recIss, oidcErrExchangeFailed)
 
 	// 自动建号关闭时未绑定身份被拒绝。
 	configureOIDC(t, s, func(c *oidc.Config) {

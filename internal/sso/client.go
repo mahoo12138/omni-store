@@ -127,9 +127,6 @@ func NewClientWithOptions(ctx context.Context, p *Provider, opts ClientOptions) 
 			userInfoURL: userInfoURL,
 			verifier: oidcProvider.Verifier(&coreosoidc.Config{
 				ClientID: copyP.ClientID,
-				// 自托管 Casdoor / Authentik / Keycloak 常以内网 http 部署，
-				// 跳过 go-oidc 对非 https issuer 的强制限制。
-				SkipIssuerCheck: !strings.HasPrefix(issuer, "https://"),
 			}),
 			httpClient: httpClient,
 		}, nil
@@ -169,22 +166,30 @@ func (c *Client) oauth2Config(redirectURI string) *oauth2.Config {
 	}
 }
 
-// AuthURL 生成带 state（OIDC 额外带 nonce）的授权页跳转地址。
-func (c *Client) AuthURL(redirectURI, state, nonce string) string {
+// AuthURL 生成带 state、PKCE (S256) 与（OIDC 时）nonce 的授权页跳转地址。
+func (c *Client) AuthURL(redirectURI, state, nonce, codeVerifier string) string {
 	cfg := c.oauth2Config(redirectURI)
+	opts := make([]oauth2.AuthCodeOption, 0, 2)
 	if c.provider.Type == TypeOIDC && nonce != "" {
-		return cfg.AuthCodeURL(state, oauth2.SetAuthURLParam("nonce", nonce))
+		opts = append(opts, oauth2.SetAuthURLParam("nonce", nonce))
 	}
-	return cfg.AuthCodeURL(state)
+	if codeVerifier != "" {
+		opts = append(opts, oauth2.S256ChallengeOption(codeVerifier))
+	}
+	return cfg.AuthCodeURL(state, opts...)
 }
 
-// Exchange 使用授权码换取令牌并解析归一化身份声明。
-func (c *Client) Exchange(ctx context.Context, code, redirectURI, expectedNonce string) (*Claims, error) {
+// Exchange 使用授权码与 PKCE code_verifier 换取令牌并解析归一化身份声明。
+func (c *Client) Exchange(ctx context.Context, code, redirectURI, expectedNonce, codeVerifier string) (*Claims, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
 	defer cancel()
 	reqCtx = context.WithValue(reqCtx, oauth2.HTTPClient, c.httpClient)
 
-	token, err := c.oauth2Config(redirectURI).Exchange(reqCtx, code)
+	opts := make([]oauth2.AuthCodeOption, 0, 1)
+	if codeVerifier != "" {
+		opts = append(opts, oauth2.VerifierOption(codeVerifier))
+	}
+	token, err := c.oauth2Config(redirectURI).Exchange(reqCtx, code, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("授权码交换失败: %w", err)
 	}
@@ -253,17 +258,13 @@ func (c *Client) exchangeOAuth2(ctx context.Context, token *oauth2.Token) (*Clai
 	if err != nil {
 		return nil, fmt.Errorf("读取用户信息失败: %w", err)
 	}
-	identifier := extractClaimString(raw, c.provider.EffectiveIdentifierField())
-	// 稳定主体标识优先级：sub -> id -> 映射标识符（GitHub/GitLab 优先用不可变数字 id）。
+	// OAuth2 必须提供不可变的主体标识（sub 或 id），禁止回退到可修改的用户名或邮箱以防账号绑定错乱。
 	sub := extractClaimString(raw, "sub")
 	if sub == "" {
 		sub = extractClaimString(raw, "id")
 	}
 	if sub == "" {
-		sub = identifier
-	}
-	if sub == "" {
-		return nil, fmt.Errorf("用户信息缺少稳定身份标识（sub / id / %s）", c.provider.EffectiveIdentifierField())
+		return nil, fmt.Errorf("用户信息缺少稳定的不可变身份标识（sub 或 id）")
 	}
 	return c.mapClaims(raw, c.provider.ID, sub), nil
 }

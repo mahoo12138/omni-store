@@ -36,7 +36,7 @@ func newFakeOAuth2Provider(t *testing.T) *fakeOAuth2Provider {
 	})
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
-		if r.Form.Get("code") != "oauth2-code" {
+		if r.Form.Get("code") != "oauth2-code" || r.Form.Get("code_verifier") == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

@@ -3,17 +3,20 @@ package sso
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/omni-store/omnistore/internal/db"
 	"github.com/omni-store/omnistore/internal/security"
+	"golang.org/x/oauth2"
 )
 
 func openTestStore(t *testing.T) (*Store, string) {
@@ -97,11 +100,21 @@ func TestExtractClaimStringFlatNestedAndNumeric(t *testing.T) {
 
 func TestOAuth2ClientExchangeAndProbe(t *testing.T) {
 	var seenUserAgent string
+	var seenVerifier string
+	var userPayload map[string]any = map[string]any{
+		"id":         987654,
+		"login":      "octocat",
+		"name":       "The Octocat",
+		"email":      "octo@github.com",
+		"avatar_url": "https://avatars.githubusercontent.com/u/987654",
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/authorize":
 			w.WriteHeader(http.StatusOK)
 		case "/token":
+			_ = r.ParseForm()
+			seenVerifier = r.Form.Get("code_verifier")
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token": "gho_test_token",
@@ -114,13 +127,7 @@ func TestOAuth2ClientExchangeAndProbe(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":         987654,
-				"login":      "octocat",
-				"name":       "The Octocat",
-				"email":      "octo@github.com",
-				"avatar_url": "https://avatars.githubusercontent.com/u/987654",
-			})
+			_ = json.NewEncoder(w).Encode(userPayload)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -154,7 +161,7 @@ func TestOAuth2ClientExchangeAndProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("construct oauth2 client: %v", err)
 	}
-	if _, err := defaultClient.Exchange(context.Background(), "code-1", "http://example.test/api/v1/auth/sso/github/callback", ""); err == nil {
+	if _, err := defaultClient.Exchange(context.Background(), "code-1", "http://example.test/api/v1/auth/sso/github/callback", "", "verifier-1"); err == nil {
 		t.Fatal("expected default oauth2 Exchange to block loopback SSRF")
 	}
 	// 云元数据地址即使开启 AllowPrivateNetworks 也必须被拒绝。
@@ -188,9 +195,24 @@ func TestOAuth2ClientExchangeAndProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	claims, err := client.Exchange(context.Background(), "code-1", "http://example.test/api/v1/auth/sso/github/callback", "")
+	verifier := oauth2.GenerateVerifier()
+	authURLStr := client.AuthURL("http://example.test/api/v1/auth/sso/github/callback", "st-1", "", verifier)
+	parsedAuthURL, err := url.Parse(authURLStr)
+	if err != nil {
+		t.Fatalf("parse auth url: %v", err)
+	}
+	sum := sha256.Sum256([]byte(verifier))
+	wantChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	if parsedAuthURL.Query().Get("code_challenge_method") != "S256" || parsedAuthURL.Query().Get("code_challenge") != wantChallenge {
+		t.Fatalf("missing or wrong PKCE S256 params: %s", authURLStr)
+	}
+
+	claims, err := client.Exchange(context.Background(), "code-1", "http://example.test/api/v1/auth/sso/github/callback", "", verifier)
 	if err != nil {
 		t.Fatalf("Exchange: %v", err)
+	}
+	if seenVerifier != verifier {
+		t.Fatalf("token endpoint code_verifier=%q want %q", seenVerifier, verifier)
 	}
 	if seenUserAgent != httpUserAgentName {
 		t.Fatalf("User-Agent=%q want %q", seenUserAgent, httpUserAgentName)
@@ -198,6 +220,15 @@ func TestOAuth2ClientExchangeAndProbe(t *testing.T) {
 	if claims.Subject != "987654" || claims.Identifier != "octocat" || claims.DisplayName != "The Octocat" ||
 		claims.Email != "octo@github.com" || claims.AvatarURL != "https://avatars.githubusercontent.com/u/987654" {
 		t.Fatalf("unexpected oauth2 claims: %+v", claims)
+	}
+
+	// OAuth2 用户信息缺少稳定 sub / id 时，严禁回退使用可变用户名/邮箱作为 subject。
+	userPayload = map[string]any{
+		"login": "mutable-user",
+		"email": "mutable@example.com",
+	}
+	if _, err := client.Exchange(context.Background(), "code-1", "http://example.test/api/v1/auth/sso/github/callback", "", verifier); err == nil {
+		t.Fatal("expected oauth2 Exchange to reject missing sub/id instead of falling back to mutable identifier")
 	}
 }
 

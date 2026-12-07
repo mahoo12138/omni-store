@@ -59,27 +59,32 @@ func NewClient(ctx context.Context, cfg *Config) (*Client, error) {
 		endpoint:     provider.Endpoint(),
 		verifier: provider.Verifier(&coreosoidc.Config{
 			ClientID: cfg.ClientID,
-			// 自托管 Casdoor 常以内网 http 部署，跳过 go-oidc 对非 https issuer 的强制校验，
-			// issuer 一致性仍由 discovery 响应与 ID token iss 声明保证。
-			SkipIssuerCheck: !strings.HasPrefix(issuer, "https://"),
 		}),
 		httpClient: httpClient,
 	}, nil
 }
 
-// AuthURL 构造带 state 与 nonce 的授权跳转地址。
-func (c *Client) AuthURL(redirectURI, state, nonce string) string {
-	return c.oauth2Config(redirectURI).AuthCodeURL(state, oauth2.SetAuthURLParam("nonce", nonce))
+// AuthURL 构造带 state、nonce 与可选 PKCE (S256) 的授权跳转地址。
+func (c *Client) AuthURL(redirectURI, state, nonce, codeVerifier string) string {
+	opts := []oauth2.AuthCodeOption{oauth2.SetAuthURLParam("nonce", nonce)}
+	if codeVerifier != "" {
+		opts = append(opts, oauth2.S256ChallengeOption(codeVerifier))
+	}
+	return c.oauth2Config(redirectURI).AuthCodeURL(state, opts...)
 }
 
-// Exchange 用授权码换取 ID token 并验签（签名、aud、exp、iss），nonce 由调用方传入比对。
-func (c *Client) Exchange(ctx context.Context, code, redirectURI, expectedNonce string) (*Claims, error) {
+// Exchange 用授权码与 PKCE code_verifier 换取 ID token 并验签（签名、aud、exp、iss），nonce 由调用方传入比对。
+func (c *Client) Exchange(ctx context.Context, code, redirectURI, expectedNonce, codeVerifier string) (*Claims, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()
 	if c.httpClient != nil {
 		reqCtx = context.WithValue(reqCtx, oauth2.HTTPClient, c.httpClient)
 	}
-	token, err := c.oauth2Config(redirectURI).Exchange(reqCtx, code)
+	opts := make([]oauth2.AuthCodeOption, 0, 1)
+	if codeVerifier != "" {
+		opts = append(opts, oauth2.VerifierOption(codeVerifier))
+	}
+	token, err := c.oauth2Config(redirectURI).Exchange(reqCtx, code, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("授权码交换失败: %w", err)
 	}
